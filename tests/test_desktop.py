@@ -9,8 +9,10 @@ import unittest
 from datetime import datetime
 from unittest.mock import Mock, patch
 
+from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from unrealgamesynclinux import APP_NAME, __version__
 from unrealgamesynclinux.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from unrealgamesynclinux.desktop_store import DesktopProfile, DesktopStore, schedule_due
 from unrealgamesynclinux.native_dialogs import WorkspaceDialog
@@ -19,6 +21,71 @@ APP = QApplication.instance() or QApplication([])
 
 
 class DesktopTests(unittest.TestCase):
+    def test_check_for_updates_uses_github_when_no_team_feed_is_configured(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.assertEqual(window.windowTitle(), APP_NAME)
+            loop = QEventLoop()
+            release = {"version": "1.1.4", "source": True}
+            menu_bar = window.menuBar()
+            self.assertEqual(menu_bar.cornerWidget(Qt.Corner.TopRightCorner).text(), f"v{__version__}")
+            project = menu_bar.actions()[0]
+            menu = project.menu()
+            action = next(action for action in menu.actions() if action.text() == "Check for updates…")
+            with (
+                patch("unrealgamesynclinux.updater.read_github_release", return_value=release) as github,
+                patch.object(QMessageBox, "information", side_effect=lambda *args: loop.quit()) as info,
+            ):
+                action.trigger()
+                timer = QTimer()
+                timer.setSingleShot(True)
+                timer.timeout.connect(loop.quit)
+                timer.start(2000)
+                loop.exec()
+                github.assert_called_once_with()
+                info.assert_called_once_with(window, "Up to date", f"You're running v{__version__}.")
+            window.close()
+
+    def test_source_update_uses_remembered_checkout_and_install_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            engine = root / "Unreal checkout" / "Engine"
+            (engine / "Source").mkdir(parents=True)
+            staged = root / "verified source"
+            prefix = root / "installed releases"
+            manifest = {"version": "1.1.10", "source": True, "archive_url": "https://example.com/source.zip"}
+            window = DesktopWindow(DesktopStore(root / "desktop.json"))
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+
+            def choose_install(dialog):
+                button = next(button for button in dialog.buttons() if button.text() == "Install update")
+                button.click()
+
+            with (
+                patch.dict(os.environ, {"UGS_INSTALL_ENGINE": str(engine), "UGS_INSTALL_PREFIX": str(prefix),
+                                        "UGS_INSTALL_DOTNET": "", "UGS_INSTALL_PIP_BOOTSTRAP": "",
+                                        "XDG_CACHE_HOME": str(root)}),
+                patch("unrealgamesynclinux.updater.read_github_release", return_value=manifest),
+                patch("unrealgamesynclinux.updater.stage_update", return_value=staged) as download,
+                patch.object(QMessageBox, "exec", choose_install),
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+                patch("unrealgamesynclinux.desktop.launch_detached") as launch,
+                patch.object(window, "quit_app", side_effect=loop.quit),
+            ):
+                window.check_updates()
+                timer.start(2000)
+                loop.exec()
+                download.assert_called_once_with(manifest, root / "kubuntu-ugs", None)
+                launch.assert_called_once_with(
+                    ["konsole", "--hold", "-e", "bash", str(staged / "install.sh"),
+                     "--engine", str(engine), "--prefix", str(prefix)],
+                    str(staged),
+                )
+            window.close()
+
     def test_invalid_settings_are_preserved_and_cannot_be_silently_overwritten(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "desktop.json"

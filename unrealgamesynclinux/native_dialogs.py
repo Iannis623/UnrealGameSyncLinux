@@ -190,6 +190,8 @@ class PreferencesDialog(_Dialog):
         self.notifications = QCheckBox("Desktop notifications"); self.notifications.setChecked(bool(options.get("notifications", True)))
         self.update_stable = QLineEdit(str(options.get("update_stable", "")))
         self.update_preview = QLineEdit(str(options.get("update_preview", "")))
+        for field in (self.update_stable, self.update_preview):
+            field.setPlaceholderText("GitHub stable releases")
         self.preview_builds = QCheckBox("Use preview update channel"); self.preview_builds.setChecked(bool(options.get("preview_builds", False)))
         self.automation_port = QSpinBox(); self.automation_port.setRange(0, 65535); self.automation_port.setSpecialValueText("Disabled"); self.automation_port.setValue(options.get("automation_port", 0))
         form = QFormLayout(); form.addRow("Bridge launcher", self.bridge); form.addRow("Linux IDE command", self.ide); form.addRow("P4V command", self.p4v); form.addRow("p4 command", self.p4); form.addRow("Terminal command", self.terminal); form.addRow("Workspace tab label", self.tab_label); form.addRow(self.startup); form.addRow(self.minimize_to_tray); form.addRow(self.notifications)

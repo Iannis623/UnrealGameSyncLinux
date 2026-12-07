@@ -107,10 +107,16 @@ def main() -> int:
         except (OSError, subprocess.CalledProcessError) as exc:
             print(f"Backend build failed: {exc}. The previous launcher is preserved.", file=sys.stderr)
             return 1
-        return install_release(source, runtime, target, bootstrap)
+        return install_release(
+            source, runtime, target, bootstrap, engine=engine,
+            dotnet=Path(dotnet) if args.dotnet else None,
+        )
 
 
-def install_release(source: Path, local_runtime: Path, target: Path, bootstrap: Path | None) -> int:
+def install_release(
+    source: Path, local_runtime: Path, target: Path, bootstrap: Path | None,
+    *, engine: Path | None = None, dotnet: Path | None = None,
+) -> int:
     local_backend = local_runtime / "UgsBridge"
     if not local_backend.is_file():
         print("The Linux backend is missing. Run bash install.sh --engine /path/to/UnrealEngine/Engine.", file=sys.stderr)
@@ -155,7 +161,15 @@ def install_release(source: Path, local_runtime: Path, target: Path, bootstrap: 
     bin_dir.mkdir(parents=True, exist_ok=True)
     launcher = bin_dir / APP_COMMAND
     legacy = bin_dir / "kubuntu-ugs"
-    write_launcher(launcher, f'export UGS_BRIDGE={shlex.quote(str(backend))}\nexport UGS_INSTALL_PREFIX={shlex.quote(str(target))}\nexec {shlex.quote(str(cli))} "$@"\n')
+    launcher_env = {
+        "UGS_BRIDGE": backend,
+        "UGS_INSTALL_PREFIX": target,
+        "UGS_INSTALL_ENGINE": engine,
+        "UGS_INSTALL_DOTNET": dotnet,
+        "UGS_INSTALL_PIP_BOOTSTRAP": bootstrap,
+    }
+    exports = "".join(f"export {key}={shlex.quote(str(value))}\n" for key, value in launcher_env.items() if value is not None)
+    write_launcher(launcher, exports + f'exec {shlex.quote(str(cli))} "$@"\n')
     write_launcher(legacy, f'exec {shlex.quote(str(launcher))} "$@"\n')
     data_dir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share").expanduser()
     if not data_dir.is_absolute():

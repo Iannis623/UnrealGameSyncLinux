@@ -35,7 +35,9 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(arguments[2:6], ["--engine", str(engine), "--dotnet", str(dotnet)])
             runtime = Path(arguments[arguments.index("--output") + 1])
             self.assertEqual(arguments[-2:], ["--artifacts-path", str(runtime.parent / "artifacts")])
-            install_release.assert_called_once_with(Path(install.__file__).resolve().parent, runtime, target, None)
+            install_release.assert_called_once_with(
+                Path(install.__file__).resolve().parent, runtime, target, None, engine=engine, dotnet=None,
+            )
             self.assertFalse(runtime.parent.exists())
 
     def test_backend_build_failure_leaves_the_existing_install_alone(self):

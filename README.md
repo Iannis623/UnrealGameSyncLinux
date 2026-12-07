@@ -32,6 +32,12 @@ Pass either the checkout or its `Engine` directory. The installer uses the engin
 
 The installer builds the bridge and its dependencies, runs the bridge's self-test, and adds **UnrealGameSyncLinux** to your application menu. It installs per user and preserves your existing configuration. Launch it with `unrealgamesynclinux` or `~/.local/bin/unrealgamesynclinux`. The previous `kubuntu-ugs` command works as an alias.
 
+## Update
+
+Choose **Project → Check for updates…** to check GitHub for a newer stable release. The app verifies the source archive before starting the installer in your terminal, using the Unreal Engine checkout from your last source install. Reopen the app when the terminal reports that installation succeeded. The right edge of the menu bar and **Help → About** show the installed version.
+
+Install v1.1.5 manually once if you are upgrading from v1.1.4 or earlier. Teams can configure their own package manifest URLs in **Application settings**.
+
 ## Open your project
 
 1. Choose **Project → Open project / workspace**. Select a local Unreal project or browse a Perforce workspace.
@@ -56,6 +62,14 @@ To keep a backend build in the development checkout, run `python3 build_backend.
 ## Publishing and contributions
 
 Publish this source tree. Locally built runtimes can contain licensed engine components and deployment settings, so keep `runtime/` and `work/` out of this public repository and its GitHub Releases. Follow [Epic's Unreal Engine license](https://www.unrealengine.com/eula/unreal) and the terms of any other components when distributing a built package.
+
+For in-app updates, attach a source ZIP built from the reviewed release tag. The updater uses the versioned filename and the SHA-256 digest GitHub records for uploaded release assets.
+
+```bash
+version=1.1.5
+name="UnrealGameSyncLinux-${version}"
+git archive --format=zip --prefix="${name}/" --output="${name}-source.zip" "v${version}"
+```
 
 Keep Perforce tickets, workspace profiles, project paths, server names, and unsanitized logs or screenshots out of issues, pull requests, and commits. Use placeholder values or a disposable local Perforce server in examples.
 

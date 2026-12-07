@@ -12,7 +12,7 @@ import re
 import shlex
 import sys
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Slot
 from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QDesktopServices
 
-from . import APP_COMMAND, APP_ICON, APP_NAME, desktop_quote
+from . import APP_COMMAND, APP_ICON, APP_NAME, __version__, desktop_quote
 from .app import apply_theme
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
@@ -1231,9 +1231,14 @@ class DesktopWindow(QMainWindow):
     def __init__(self, store: DesktopStore | None = None, auto_open=False):
         super().__init__()
         self.store = store or DesktopStore(); self.closing = False; self.retired = []; self.update_worker = None
+        self.update_callback = None
         self.issue_alerts = {}; self.issue_dismissed = {}
         self.setWindowTitle(APP_NAME); self.resize(1450, 950)
         self.setWindowIcon(QIcon(str(APP_ICON)))
+        version = QLabel(f"v{__version__}", self.menuBar())
+        version.setContentsMargins(8, 0, 8, 0)
+        version.setToolTip("Installed version")
+        self.menuBar().setCornerWidget(version, Qt.Corner.TopRightCorner)
         self.tabs = QTabWidget(); self.tabs.setTabsClosable(True); self.tabs.tabCloseRequested.connect(self.close_tab); self.setCentralWidget(self.tabs)
         self.empty = QLabel("Open an Unreal project to begin.\nThe matching source-built UGS backend handles project discovery, sync and builds."); self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter); self.tabs.addTab(self.empty, "Getting started")
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1259,7 +1264,7 @@ class DesktopWindow(QMainWindow):
             if profile.recent: recent.addAction(profile.name, lambda checked=False, value=profile: self.open_profile(value))
         recent.addSeparator(); recent.addAction("Clear recent list", self.clear_recent)
         file.addSeparator(); file.addAction("Application settings…", self.preferences); file.addAction("Linux custom tools…", self.custom_tools); file.addAction("Check for updates…", self.check_updates); file.addAction("Quit", self.quit_app)
-        help_menu = self.menuBar().addMenu("Help"); help_menu.addAction("About", lambda: QMessageBox.information(self, APP_NAME, "Native Qt desktop with a source-built Epic UGS core.\nEpic source/binaries retain the Unreal Engine license.\nLinux desktop integrations replace Windows-specific tools."))
+        help_menu = self.menuBar().addMenu("Help"); help_menu.addAction("About", lambda: QMessageBox.information(self, APP_NAME, f"{APP_NAME} v{__version__}\n\nNative Qt desktop with a source-built Epic UGS core.\nEpic source/binaries retain the Unreal Engine license.\nLinux desktop integrations replace Windows-specific tools."))
 
     def save(self):
         try: self.store.save()
@@ -1318,43 +1323,109 @@ class DesktopWindow(QMainWindow):
         for tool in tools: menu.addAction(tool["name"], lambda value=tool: self.run_custom_tool(value))
         if tools: menu.exec(self.mapToGlobal(self.rect().center()))
 
-    def check_updates(self, download=False):
-        if self.update_worker and self.update_worker.isRunning():
-            if download: QTimer.singleShot(50, lambda: self.check_updates(True))
+    def check_updates(self):
+        if self.update_worker:
             return
-        from .updater import UpdateWorker
         key = "update_preview" if self.store.options.get("preview_builds") else "update_stable"
-        url = self.store.options.get(key, "")
-        if not url:
-            QMessageBox.information(self, "Distribution not configured", "Set your team's stable or preview Linux package manifest URL in Application settings. The distribution must contain this frontend and its matching backend."); return
+        url = self.store.options.get(key) or ""
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kubuntu-ugs"
-        p4_command = tokens(self.store.options.get("p4", "p4"))
-        pane = self.tabs.currentWidget()
-        if isinstance(pane, WorkspacePane):
-            workspace = pane.snapshot.get("workspace") or {}
-            for flag, key, default in (("-p", "ServerAndPort", pane.profile.server), ("-u", "UserName", pane.profile.user)):
-                if workspace.get(key) or default: p4_command += [flag, workspace.get(key) or default]
-        worker = UpdateWorker(url, cache, download, self, p4_command=p4_command); self.update_worker = worker
-        worker.failed.connect(lambda message: QMessageBox.warning(self, "Update failed", message))
-        def ready(result):
-            version = result["manifest"]["version"]
-            if not download:
-                from . import __version__
-                if version == __version__: QMessageBox.information(self, "Up to date", f"This channel is already at {version}."); return
-                if QMessageBox.question(self, "Package update", f"Download and verify Linux package {version}?") == QMessageBox.StandardButton.Yes:
-                    QTimer.singleShot(0, lambda: self.check_updates(True))
-            else:
-                directory = Path(result["directory"])
-                if QMessageBox.question(self, "Update ready", f"Package {version} is downloaded and its SHA-256 verified. Close UGS and open the installer in Konsole?") != QMessageBox.StandardButton.Yes: return
-                if any(isinstance(self.tabs.widget(index), WorkspacePane) and self.tabs.widget(index).client.busy for index in range(self.tabs.count())):
-                    QMessageBox.information(self, "Finish active work", f"Finish or cancel active workspace operations, then run:\nbash {directory / 'install.sh'}"); return
-                try:
-                    argv = tokens(self.store.options["terminal"]) + ["--hold", "-e", "bash", str(directory / "install.sh")]
-                    prefix = os.environ.get("UGS_INSTALL_PREFIX")
-                    if prefix: argv += ["--prefix", prefix]
-                    launch_detached(argv, str(directory)); self.quit_app()
-                except (ValueError, OSError) as error: QMessageBox.warning(self, "Installer could not start", str(error))
-        worker.completed.connect(ready); worker.start()
+        p4_command = None
+        if url.startswith("p4:"):
+            p4_command = tokens(self.store.options.get("p4", "p4"))
+            pane = self.tabs.currentWidget()
+            if isinstance(pane, WorkspacePane):
+                workspace = pane.snapshot.get("workspace") or {}
+                for flag, key, default in (("-p", "ServerAndPort", pane.profile.server), ("-u", "UserName", pane.profile.user)):
+                    if workspace.get(key) or default:
+                        p4_command += [flag, workspace.get(key) or default]
+        self.run_update_worker(url, cache, p4_command, lambda result: self.offer_update(result["manifest"], cache, p4_command))
+
+    def run_update_worker(self, source, cache, p4_command, on_ready):
+        from .updater import UpdateWorker
+
+        worker = UpdateWorker(source, cache, self, p4_command=p4_command)
+        self.update_worker = worker
+        self.update_callback = on_ready
+        worker.completed.connect(self.update_ready)
+        worker.failed.connect(self.update_failed)
+        worker.finished.connect(self.update_finished)
+        worker.start()
+
+    @Slot(object)
+    def update_ready(self, result):
+        if not self.closing and self.sender() is self.update_worker:
+            self.update_callback(result)
+
+    @Slot(str)
+    def update_failed(self, message):
+        if not self.closing:
+            QMessageBox.warning(self, "Update failed", message)
+
+    @Slot()
+    def update_finished(self):
+        worker = self.sender()
+        if self.update_worker is worker:
+            self.update_worker = None
+            self.update_callback = None
+        worker.deleteLater()
+
+    def offer_update(self, manifest, cache, p4_command):
+        from .updater import version_parts
+
+        version = manifest["version"]
+        source = manifest["source"]
+        if version == __version__ or (source and version_parts(version) < version_parts(__version__)):
+            QMessageBox.information(self, "Up to date", f"You're running v{__version__}.")
+            return
+        if not manifest.get("archive_url"):
+            QMessageBox.information(self, "Manual update available", f"GitHub has v{version}. Download the source from GitHub Releases and run the installer to update.")
+            return
+        method = ("The installer builds the backend from your local Unreal Engine checkout."
+                  if source else "The installer uses your team's Linux update package.")
+        prompt = f"Installed version  {__version__}\nAvailable version  {version}\n\n{method}"
+        dialog = QMessageBox(QMessageBox.Icon.Information, "Update available", prompt, parent=self)
+        install_button = dialog.addButton("Install update", QMessageBox.ButtonRole.AcceptRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() != install_button:
+            return
+        arguments = []
+        if source:
+            engine = os.environ.get("UGS_INSTALL_ENGINE", "")
+            if not engine or not (Path(engine) / "Source").is_dir():
+                engine = QFileDialog.getExistingDirectory(self, "Choose your Unreal Engine source checkout", engine)
+                if not engine:
+                    return
+            arguments += ["--engine", engine]
+            dotnet = os.environ.get("UGS_INSTALL_DOTNET")
+            if dotnet and os.access(dotnet, os.X_OK):
+                arguments += ["--dotnet", dotnet]
+        bootstrap = os.environ.get("UGS_INSTALL_PIP_BOOTSTRAP")
+        if bootstrap and Path(bootstrap).is_file():
+            arguments += ["--pip-bootstrap", bootstrap]
+        self.run_update_worker(
+            manifest, cache, p4_command, lambda result: self.install_update(result["directory"], version, arguments),
+        )
+
+    def install_update(self, directory, version, arguments):
+        if QMessageBox.question(
+            self, "Update ready", f"v{version} was downloaded and verified. Close UnrealGameSyncLinux and run the installer in your terminal?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if any(isinstance(self.tabs.widget(index), WorkspacePane) and self.tabs.widget(index).client.busy for index in range(self.tabs.count())):
+            QMessageBox.information(self, "Finish active work", "Finish or cancel active workspace operations before installing the update.")
+            return
+        try:
+            directory = Path(directory)
+            terminal = tokens(self.store.options.get("terminal") or "konsole")
+            argv = terminal + ["--hold", "-e", "bash", str(directory / "install.sh"), *arguments]
+            prefix = os.environ.get("UGS_INSTALL_PREFIX")
+            if prefix:
+                argv += ["--prefix", prefix]
+            launch_detached(argv, str(directory))
+            self.quit_app()
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Installer could not start", str(error))
 
     def run_custom_tool(self, tool):
         pane = self.tabs.currentWidget()
@@ -1498,6 +1569,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("IndependentTools")
     app.setDesktopFileName("kubuntu-ugs")
     app.setWindowIcon(QIcon(str(APP_ICON)))
