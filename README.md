@@ -26,7 +26,7 @@ bash install.sh
 
 If `dotnet` is missing from your PATH, add `--dotnet /path/to/dotnet` to the build command. Set up your Unreal Engine source checkout and its dependencies using the instructions for that checkout before building. The command above builds only the UGS bridge and its dependencies, and puts its artifacts in the ignored `runtime/` and `work/` directories.
 
-The installer creates a per-user Python environment, copies your locally built runtime, runs its self-test, and adds **UnrealGameSyncLinux** to your application menu. You can also launch it with `~/.local/bin/kubuntu-ugs`. Existing desktop preferences stay in your per-user configuration.
+The installer creates a per-user Python environment, copies your locally built runtime, runs its self-test, and adds **UnrealGameSyncLinux** to your application menu. Launch it from a terminal with `unrealgamesynclinux` or `~/.local/bin/unrealgamesynclinux`. The previous `kubuntu-ugs` command works as an alias, and both commands use your existing per-user configuration.
 
 ## Open your project
 

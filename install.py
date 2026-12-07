@@ -13,12 +13,44 @@ import venv
 import platform
 import uuid
 
-from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
+from unrealgamesynclinux import APP_COMMAND, APP_ICON, APP_NAME, __version__, desktop_quote
 
 
-def desktop_quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
-    return f'"{escaped}"'
+def write_launcher(launcher: Path, script: str) -> None:
+    temporary = launcher.with_name(f".{launcher.name}-{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(f"#!/bin/sh\n{script}", encoding="utf-8")
+        temporary.chmod(0o755)
+        os.replace(temporary, launcher)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def update_existing_autostart(launcher: Path, legacy: Path, install_prefix: Path) -> None:
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    entry = config_dir / "autostart/kubuntu-ugs.desktop"
+    if not entry.is_file() or entry.is_symlink():
+        return
+
+    previous = entry.read_text(encoding="utf-8")
+    old_locations = [legacy, *install_prefix.glob(f"releases/*/venv/bin/{legacy.name}"), Path(legacy.name)]
+    old_commands = [form for path in old_locations for form in (desktop_quote(str(path)), str(path))]
+    new_command = desktop_quote(str(launcher))
+    lines = previous.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if not line.startswith("Exec="):
+            continue
+        for command in old_commands:
+            prefix = f"Exec={command}"
+            if line.startswith(prefix):
+                remainder = line[len(prefix):]
+                if not remainder or remainder[0].isspace():
+                    lines[index] = f"Exec={new_command}{remainder}"
+                    break
+        break
+    updated = "".join(lines)
+    if updated != previous:
+        entry.write_text(updated, encoding="utf-8")
 
 
 def main() -> int:
@@ -64,7 +96,7 @@ def main() -> int:
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"Installation failed: {exc}\nEnsure python3-venv is installed and PyPI is reachable. No desktop launcher was installed.", file=sys.stderr)
         return 1
-    cli = environment / "bin" / "kubuntu-ugs"
+    cli = environment / "bin" / APP_COMMAND
     runtime = release / "runtime"
     shutil.copytree(local_runtime, runtime)
     for filename in ("LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md"):
@@ -80,11 +112,10 @@ def main() -> int:
     shutil.copy2(APP_ICON, icon)
     bin_dir = Path.home() / ".local" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    launcher = bin_dir / "kubuntu-ugs"
-    temporary_launcher = launcher.with_name(".kubuntu-ugs-" + uuid.uuid4().hex)
-    temporary_launcher.write_text(f'#!/bin/sh\nexport UGS_BRIDGE={shlex.quote(str(backend))}\nexport UGS_INSTALL_PREFIX={shlex.quote(str(target))}\nexec {shlex.quote(str(cli))} "$@"\n', encoding="utf-8")
-    temporary_launcher.chmod(0o755)
-    os.replace(temporary_launcher, launcher)
+    launcher = bin_dir / APP_COMMAND
+    legacy = bin_dir / "kubuntu-ugs"
+    write_launcher(launcher, f'export UGS_BRIDGE={shlex.quote(str(backend))}\nexport UGS_INSTALL_PREFIX={shlex.quote(str(target))}\nexec {shlex.quote(str(cli))} "$@"\n')
+    write_launcher(legacy, f'exec {shlex.quote(str(launcher))} "$@"\n')
     data_dir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share").expanduser()
     if not data_dir.is_absolute():
         data_dir = Path.home() / ".local" / "share"
@@ -97,6 +128,10 @@ def main() -> int:
         f"Exec={desktop_quote(str(launcher))} %u\nIcon={icon}\nTerminal=false\nCategories=Development;\nStartupNotify=true\nMimeType=x-scheme-handler/ugs;\n",
         encoding="utf-8",
     )
+    try:
+        update_existing_autostart(launcher, legacy, target)
+    except (OSError, UnicodeError) as exc:
+        print(f"Could not update the existing autostart entry: {exc}", file=sys.stderr)
     cache_tool = shutil.which("update-desktop-database")
     if cache_tool:
         subprocess.run([cache_tool, str(applications)], check=False)

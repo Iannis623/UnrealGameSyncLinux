@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = ["PySide6-Essentials>=6.8,<6.11"]
 
 [project.scripts]
+unrealgamesynclinux = "unrealgamesynclinux.desktop:main"
 kubuntu-ugs = "unrealgamesynclinux.desktop:main"
 
 [tool.setuptools.packages.find]

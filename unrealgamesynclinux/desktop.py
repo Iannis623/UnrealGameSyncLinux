@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QDesktopServices
 
-from . import APP_ICON, APP_NAME
+from . import APP_COMMAND, APP_ICON, APP_NAME, desktop_quote
 from .app import apply_theme
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
@@ -1455,9 +1455,9 @@ class DesktopWindow(QMainWindow):
         if self.store.options.get("startup"):
             path.parent.mkdir(parents=True, exist_ok=True)
             from shutil import which
-            executable = which("kubuntu-ugs") or str(Path(sys.executable).parent / "kubuntu-ugs")
-            escaped = executable.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-            path.write_text(f'[Desktop Entry]\nType=Application\nName={APP_NAME}\nExec="{escaped}"\nTerminal=false\n', encoding="utf-8")
+            installed = Path.home() / ".local" / "bin" / APP_COMMAND
+            executable = str(installed) if installed.is_file() else which(APP_COMMAND) or str(Path(sys.executable).parent / APP_COMMAND)
+            path.write_text(f"[Desktop Entry]\nType=Application\nName={APP_NAME}\nExec={desktop_quote(executable)}\nTerminal=false\n", encoding="utf-8")
         elif path.is_file(): path.unlink()
 
     def close_tab(self, index):
