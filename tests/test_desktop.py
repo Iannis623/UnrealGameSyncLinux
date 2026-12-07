@@ -1,0 +1,154 @@
+import os
+import json
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from pathlib import Path
+import tempfile
+import unittest
+from datetime import datetime
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication
+from kubuntu_ugs.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
+from kubuntu_ugs.desktop_store import DesktopProfile, DesktopStore, schedule_due
+from kubuntu_ugs.native_dialogs import WorkspaceDialog
+
+APP = QApplication.instance() or QApplication([])
+
+
+class DesktopTests(unittest.TestCase):
+    def test_invalid_settings_are_preserved_and_cannot_be_silently_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "desktop.json"
+            original = json.dumps({"version": 2, "profiles": [{"schedule_days": "Wednesday"}]})
+            path.write_text(original, encoding="utf-8")
+            store = DesktopStore(path)
+            self.assertTrue(store.load_error)
+            with self.assertRaises(ValueError): store.save()
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_session_state_distinguishes_closed_tabs_from_recent_projects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "desktop.json"
+            store = DesktopStore(path)
+            store.profiles = [DesktopProfile(name="Closed", is_open=False, recent=True), DesktopProfile(name="Open", is_open=True, recent=False)]
+            store.save(); restored = DesktopStore(path)
+            self.assertFalse(restored.load_error)
+            self.assertEqual([(p.is_open, p.recent) for p in restored.profiles], [(False, True), (True, False)])
+
+    def test_workspace_editor_preserves_identity_and_nonvisible_settings(self):
+        profile = DesktopProfile(directory="/tmp/project", scheduled=True, binaries=True, archive_channels=["Linux"], server="127.0.0.1:1666", user="tester", client="linux")
+        dialog = WorkspaceDialog(profile)
+        dialog.name.setText("Renamed")
+        edited = dialog.value()
+        self.assertEqual(edited.id, profile.id)
+        self.assertTrue(edited.scheduled and edited.binaries)
+        self.assertEqual(edited.archive_channels, ["Linux"])
+        self.assertEqual((edited.server, edited.user, edited.client), (profile.server, profile.user, profile.client))
+
+    def test_filters_use_domain_facts_and_robomerge_client(self):
+        profile = DesktopProfile(type_filter="Code")
+        row = {"number": 123, "user": "maya", "client": "ROBOMERGE_Main", "description": "regular change", "details": {"ContainsCode": True}, "summary": {"Badges": []}}
+        self.assertTrue(change_visible(row, profile))
+        profile.robomerge = "badged"
+        self.assertFalse(change_visible(row, profile))
+        row["summary"]["Badges"] = [{"BuildType": "Editor:Linux", "BadgeName": "Editor"}]
+        self.assertTrue(change_visible(row, profile))
+        profile.author = "alex, may"
+        self.assertTrue(change_visible(row, profile))
+        profile.author = "alex"
+        self.assertFalse(change_visible(row, profile))
+
+    def test_schedule_runs_once_in_its_minute_not_on_a_late_launch(self):
+        profile = DesktopProfile(scheduled=True, schedule_days=[2], schedule_time="06:30")
+        now = datetime(2026, 11, 4, 6, 30, 20)
+        self.assertTrue(schedule_due(profile, now))
+        profile.schedule_last = "2026-11-04"
+        self.assertFalse(schedule_due(profile, now))
+        profile.schedule_last = ""
+        self.assertFalse(schedule_due(profile, now.replace(hour=8)))
+
+    def test_ide_arguments_are_not_shell_code(self):
+        self.assertEqual(expanded_command('code "{root}" --goto "{project}"', {"rootDirectory": "/path with space", "projectFile": "/p/Game.uproject"}), ["code", "/path with space", "--goto", "/p/Game.uproject"])
+        self.assertEqual(expanded_command('tool {arguments}', {}, extra_arguments='--name "a b" --literal "$(not-a-shell)"'), ["tool", "--name", "a b", "--literal", "$(not-a-shell)"])
+
+    def test_window_tabs_and_authoritative_state_rendering(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = DesktopStore(Path(folder) / "desktop.json")
+            window = DesktopWindow(store)
+            profile = DesktopProfile(name="Fixture")
+            pane = window.open_profile(profile, connect=False)
+            pane.apply_snapshot({"workspace": {"ClientName": "fixture"}, "state": {"CurrentChangeNumber": 123, "LastBuiltChangeNumber": 120, "LastSyncResult": "Success"}, "changes": [{"number": 123, "user": "maya", "time": "2026-11-04T06:30:00Z", "description": "test", "details": {"ContainsCode": True}, "summary": {"Verdict": "Good", "CurrentUsers": ["maya"], "Badges": []}}], "latestChangeTypes": [{"Name": "LatestChange", "Description": "Latest Change"}], "apiUrl": "http://localhost"})
+            self.assertIn("Current CL 123", pane.overview.text())
+            self.assertEqual(pane.visible_change_numbers(), [123])
+            self.assertIn("CURRENT", pane.table.item(0, 6).text())
+            self.assertIn("Good", pane.table.item(0, 6).text())
+            pane.table.selectRow(0)
+            self.assertEqual(pane.selected_change(), 123)
+            window.close()
+
+    def test_history_footer_loads_one_page_and_preserves_the_changelist_position(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1150, 850)
+            window.show()
+            changes = [{"number": number, "user": "maya", "description": "change"} for number in range(500, 399, -1)]
+            current = {"workspace": {"ClientName": "fixture"}}
+            pane.apply_snapshot({**current, "changes": changes[:INITIAL_HISTORY_LIMIT]})
+            APP.processEvents()
+            self.assertIs(pane.table.cellWidget(INITIAL_HISTORY_LIMIT, 0), pane.history_load_button.parentWidget())
+            self.assertEqual(pane.visible_change_numbers(), [row["number"] for row in changes[:INITIAL_HISTORY_LIMIT]])
+            scrollbar = pane.table.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+            position = scrollbar.value()
+
+            with patch.object(pane, "call") as call:
+                pane.history_load_button.click()
+                pane.history_load_button.click()
+                call.assert_called_once_with("refresh", count=INITIAL_HISTORY_LIMIT + HISTORY_PAGE_SIZE, on_error=pane.history_request_failed)
+                self.assertFalse(pane.history_load_button.isEnabled())
+                # The acknowledgement carries the previous list while the monitor fetches.
+                pane.apply_snapshot({**current, "changes": changes[:INITIAL_HISTORY_LIMIT]})
+                self.assertFalse(pane.history_load_button.isEnabled())
+            pane.apply_snapshot({**current, "changes": changes})
+            APP.processEvents()
+            self.assertEqual(pane.visible_change_numbers()[-1], 400)
+            self.assertIsNone(pane.history_load_button)
+            self.assertFalse(pane.history_timer.isActive())
+            self.assertEqual(scrollbar.value(), position)
+
+    def test_status_drawer_keeps_large_errors_out_of_the_changelist_layout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1150, 850)
+            window.show()
+            APP.processEvents()
+            original_height = pane.table.height()
+            status = "Metadata: Connection failed\n" + "\n".join(f"Trace line {index}" for index in range(120))
+            pane.set_status(status)
+            APP.processEvents()
+            self.assertTrue(pane.status_details.isHidden())
+            self.assertEqual(pane.table.height(), original_height)
+            self.assertEqual(pane.status.text(), "Metadata: Connection failed")
+            self.assertEqual(pane.content_splitter.count(), 3)
+            sizes = pane.content_splitter.sizes()
+            pane.content_splitter.setSizes([sizes[0] - 30, sizes[1] + 30, sizes[2]])
+            APP.processEvents()
+            self.assertLess(pane.table.height(), original_height)
+            pane.status_toggle.click()
+            APP.processEvents()
+            self.assertTrue(pane.status_details.isVisible())
+            self.assertEqual(pane.status_details.toPlainText(), status)
+            height = pane.status_details.height()
+            pane.status_toggle.click()
+            APP.processEvents()
+            self.assertTrue(pane.status_details.isHidden())
+            pane.status_toggle.click()
+            APP.processEvents()
+            self.assertAlmostEqual(pane.status_details.height(), height, delta=5)
+
+
+if __name__ == "__main__": unittest.main()

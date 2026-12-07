@@ -1,0 +1,1068 @@
+"""Native Linux desktop shell for the source-built Epic UGS domain host."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl
+from PySide6.QtGui import QAction, QColor, QIcon, QPixmap, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSizePolicy, QSplitter, QSystemTrayIcon,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+)
+from PySide6.QtGui import QDesktopServices
+
+from . import APP_ICON, APP_NAME
+from .app import apply_theme
+from .bridge_client import BridgeClient, default_bridge
+from .core import tokens
+from .desktop_store import DesktopProfile, DesktopStore, schedule_due
+from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceDialog
+
+
+INITIAL_HISTORY_LIMIT = 100
+HISTORY_PAGE_SIZE = 250
+
+
+def launch_detached(argv: list[str], directory: str = ""):
+    process = QProcess()
+    process.setProgram(argv[0]); process.setArguments(argv[1:])
+    if directory:
+        process.setWorkingDirectory(directory)
+    process.setStandardInputFile(QProcess.nullDevice())
+    process.setStandardOutputFile(QProcess.nullDevice())
+    process.setStandardErrorFile(QProcess.nullDevice())
+    result = process.startDetached()
+    success = result[0] if isinstance(result, tuple) else result
+    if not success:
+        raise OSError(f"Could not launch {argv[0]}. Check its path and permissions.")
+
+
+def expanded_command(template: str, snapshot: dict, change: int = 0, extra_arguments: str = "") -> list[str]:
+    values = {"root": snapshot.get("rootDirectory", ""), "project": snapshot.get("projectFile", ""), "change": str(change), "server": (snapshot.get("workspace") or {}).get("ServerAndPort", ""), "user": (snapshot.get("workspace") or {}).get("UserName", ""), "client": (snapshot.get("workspace") or {}).get("ClientName", ""), "arguments": extra_arguments}
+    result = []
+    for argument in tokens(template):
+        if argument == "{arguments}": result.extend(shlex.split(extra_arguments))
+        else: result.append(argument.format_map(values))
+    return result
+
+
+def change_visible(change: dict, profile: DesktopProfile, search: str = "", exclude_patterns: list[str] | None = None) -> bool:
+    details, summary = change.get("details") or {}, change.get("summary") or {}
+    if profile.type_filter != "All" and not details.get({"Code": "ContainsCode", "Content": "ContainsContent", "UEFN": "ContainsUEFN"}.get(profile.type_filter, "")):
+        return False
+    author_filters = [part.strip().casefold() for part in profile.author.split(",") if part.strip()]
+    if author_filters and not any(part in change.get("user", "").casefold() for part in author_filters):
+        return False
+    badges = summary.get("Badges") or []
+    robomerge = "robomerge" in (change.get("client") or "").casefold()
+    if robomerge and (profile.robomerge == "none" or profile.robomerge == "badged" and not badges):
+        return False
+    if profile.badge_filter and not any(profile.badge_filter.casefold() in str(badge.get("BadgeName", badge.get("BuildType", ""))).casefold() for badge in badges):
+        return False
+    description = change.get("description") or ""
+    if not profile.show_automated:
+        if change.get("user", "").casefold() == "buildmachine" and "lightmaps" not in description.casefold():
+            return False
+        for pattern in exclude_patterns or []:
+            try:
+                if re.search(pattern, description, re.IGNORECASE): return False
+            except re.error:
+                continue
+    if not profile.show_unreviewed and not summary.get("Reviews"):
+        return False
+    return search.casefold() in f"{change.get('number')} {change.get('user')} {description}".casefold()
+
+
+class WorkspacePane(QWidget):
+    def __init__(self, owner: "DesktopWindow", profile: DesktopProfile):
+        super().__init__()
+        self.owner, self.profile = owner, profile
+        self.snapshot: dict = {}
+        self.rows: list[dict] = []
+        self.ready = False
+        self.needs_reopen = False
+        self.count = self.history_limit = INITIAL_HISTORY_LIMIT
+        self.history_anchor: int | None = None
+        self.history_load_button: QPushButton | None = None
+        self.history_timer = QTimer(self)
+        self.history_timer.setSingleShot(True)
+        self.history_timer.setInterval(30_000)
+        self.history_timer.timeout.connect(self.history_request_timed_out)
+        self.notified_builds: dict[str, int] = {}
+        self.client = BridgeClient(owner.store.options.get("bridge") or default_bridge(), self)
+        self.client.output.connect(self.log_text)
+        self.client.event.connect(self.backend_event)
+        self.client.busy_changed.connect(self.update_controls)
+        self.client.process.finished.connect(self.disconnected)
+        self.create_ui()
+
+    def create_ui(self):
+        layout = QVBoxLayout(self)
+        self.overview = QLabel("Project not connected")
+        self.overview.setTextFormat(Qt.TextFormat.PlainText)
+        self.overview.setWordWrap(True)
+        summary_row = QHBoxLayout(); self.logo = QLabel(); self.logo.setMaximumSize(150, 80); self.logo.hide(); summary_row.addWidget(self.logo); summary_row.addWidget(self.overview, 1); layout.addLayout(summary_row)
+        self.message = QTextBrowser(); self.message.setOpenExternalLinks(True); self.message.setMaximumHeight(75); self.message.hide(); layout.addWidget(self.message)
+        toolbar = QHBoxLayout()
+        self.reopen = QPushButton("Open / reconnect"); self.reopen.clicked.connect(self.connect_backend); toolbar.addWidget(self.reopen)
+        self.refresh = QPushButton("Refresh"); self.refresh.clicked.connect(lambda: self.call("refresh", count=self.count)); toolbar.addWidget(self.refresh)
+        self.latest = QComboBox(); self.latest.addItem("Latest Change", "LatestChange"); toolbar.addWidget(self.latest)
+        self.sync = QPushButton("Sync now"); self.sync.setObjectName("primary"); self.sync.clicked.connect(lambda: self.update("sync", latest=True)); toolbar.addWidget(self.sync)
+        self.run = QPushButton("Unreal Editor"); self.run.clicked.connect(self.launch_editor); toolbar.addWidget(self.run)
+        self.options_button = QPushButton("Options ▾"); self.options_button.clicked.connect(self.show_options); toolbar.addWidget(self.options_button)
+        layout.addLayout(toolbar)
+        filter_bar = QHBoxLayout()
+        self.search = QLineEdit(); self.search.setPlaceholderText("Search changes…"); self.search.textChanged.connect(self.render_rows); filter_bar.addWidget(self.search, 2)
+        self.kind = QComboBox(); self.kind.addItems(["All", "Code", "Content", "UEFN"]); self.kind.setCurrentText(self.profile.type_filter); self.kind.currentTextChanged.connect(self.set_type); filter_bar.addWidget(self.kind)
+        self.author = QLineEdit(self.profile.author); self.author.setPlaceholderText("Authors, comma-separated"); self.author.editingFinished.connect(self.set_author); filter_bar.addWidget(self.author)
+        self.badge = QLineEdit(self.profile.badge_filter); self.badge.setPlaceholderText("Badge filter"); self.badge.editingFinished.connect(self.set_badge); filter_bar.addWidget(self.badge)
+        layout.addLayout(filter_bar)
+        self.content_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.setHandleWidth(8)
+        self.table = QTableWidget(0, 8); self.table.setHorizontalHeaderLabels(["Type", "Change", "Submitted", "Author", "Description", "CIS", "Status / users", "Bisect"])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.setWordWrap(False); self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((0, 85), (1, 85), (2, 150), (3, 105), (5, 160), (6, 150), (7, 85)): self.table.setColumnWidth(col, width)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); self.table.customContextMenuRequested.connect(self.context_menu)
+        self.table.itemSelectionChanged.connect(self.selection_changed)
+        self.table.itemDoubleClicked.connect(self.sync_double_clicked_change)
+        self.table.setMinimumHeight(72)
+        self.content_splitter.addWidget(self.table)
+        self.details = QTextBrowser()
+        self.details.setMinimumHeight(46)
+        self.details.setPlaceholderText("Select a changelist to see its details.")
+        self.details.setOpenExternalLinks(False)
+        self.details.anchorClicked.connect(self.description_link)
+        self.content_splitter.addWidget(self.details)
+        activity = QWidget()
+        activity_layout = QVBoxLayout(activity)
+        activity_layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.build_after = QCheckBox("Build after sync"); self.build_after.setChecked(self.profile.build_after); self.build_after.toggled.connect(lambda value: self.preference("build_after", value)); row.addWidget(self.build_after)
+        self.run_after = QCheckBox("Run after sync"); self.run_after.setChecked(self.profile.run_after); self.run_after.toggled.connect(lambda value: self.preference("run_after", value)); row.addWidget(self.run_after)
+        self.ide_after = QCheckBox("Open IDE"); self.ide_after.setChecked(self.profile.ide_after); self.ide_after.toggled.connect(lambda value: self.preference("ide_after", value)); row.addWidget(self.ide_after)
+        self.binary = QCheckBox("Precompiled binaries"); self.binary.setChecked(self.profile.binaries); self.binary.toggled.connect(self.set_binaries); row.addWidget(self.binary)
+        activity_layout.addLayout(row)
+        self.log = QPlainTextEdit()
+        self.log.setMinimumHeight(46)
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(4000)
+        self.log.setPlaceholderText("UGS sync, build and monitor output appears here.")
+        activity_layout.addWidget(self.log, 1)
+        self.content_splitter.addWidget(activity)
+        self.content_splitter.setSizes([450, 110, 150])
+
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.addWidget(self.content_splitter, 1)
+        progress_row = QHBoxLayout(); self.progress = QProgressBar(); self.progress.setRange(0, 1000); self.progress.setValue(0); progress_row.addWidget(self.progress, 1)
+        self.cancel = QPushButton("Cancel operation"); self.cancel.clicked.connect(self.client.cancel); progress_row.addWidget(self.cancel); body_layout.addLayout(progress_row)
+
+        self.drawer_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.drawer_splitter.setChildrenCollapsible(False)
+        self.drawer_splitter.setHandleWidth(8)
+        self.drawer_splitter.addWidget(body)
+        self.status_details = QPlainTextEdit()
+        self.status_details.setReadOnly(True)
+        self.status_details.setMinimumHeight(56)
+        self.status_details.setAccessibleName("Status details")
+        self.drawer_splitter.addWidget(self.status_details)
+        self.status_details.hide()
+        self.drawer_height = 0
+        layout.addWidget(self.drawer_splitter, 1)
+
+        status_bar = QHBoxLayout()
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_bar.addWidget(self.status, 1)
+        self.status_toggle = QToolButton()
+        self.status_toggle.setText("Status details")
+        self.status_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.status_toggle.setArrowType(Qt.ArrowType.UpArrow)
+        self.status_toggle.setCheckable(True)
+        self.status_toggle.setToolTip("Show or hide the full monitor and operation status")
+        self.status_toggle.toggled.connect(self.toggle_status_drawer)
+        status_bar.addWidget(self.status_toggle)
+        layout.addLayout(status_bar)
+        self.set_status("Open this project to start its monitors.")
+        self.update_controls()
+
+    def set_status(self, text: str):
+        headline = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        self.status.setText(headline)
+        self.status.setToolTip(headline)
+        if self.status_details.toPlainText() != text:
+            self.status_details.setPlainText(text)
+
+    def toggle_status_drawer(self, expanded: bool):
+        if expanded:
+            total = self.drawer_splitter.height() - self.drawer_splitter.handleWidth()
+            height = min(self.drawer_height or max(120, total // 4), total)
+            self.status_details.show()
+            self.drawer_splitter.setSizes([total - height, height])
+        else:
+            self.drawer_height = self.status_details.height()
+            self.status_details.hide()
+        self.status_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.UpArrow)
+
+    def preference(self, field, value):
+        setattr(self.profile, field, value); self.owner.save()
+
+    def set_type(self, value): self.preference("type_filter", value); self.render_rows()
+    def set_author(self): self.preference("author", self.author.text()); self.render_rows()
+    def set_badge(self): self.preference("badge_filter", self.badge.text()); self.render_rows()
+
+    def connect_backend(self):
+        if self.client.busy: return
+        profile = self.profile
+        env = QProcessEnvironment.systemEnvironment()
+        selected = Path(profile.directory).absolute()
+        working_directory = selected.parent if selected.is_file() else selected
+        if working_directory.is_dir():
+            resolved_directory = str(working_directory.resolve())
+            self.client.process.setWorkingDirectory(resolved_directory)
+            # Perforce uses PWD to choose among the client's alternate roots.
+            if os.name == "posix":
+                env.insert("PWD", resolved_directory)
+        for field, key in (("server", "P4PORT"), ("user", "P4USER"), ("client", "P4CLIENT")):
+            if getattr(profile, field): env.insert(key, getattr(profile, field))
+        self.client.process.setProcessEnvironment(env)
+        self.finish_history_request()
+        self.count = self.history_limit = INITIAL_HISTORY_LIMIT
+        self.ready = False; self.needs_reopen = False; self.rows = []; self.render_rows()
+        extra = {"globalDirectory": self.owner.store.options["global_directory"]} if self.owner.store.options.get("global_directory") else {}
+        self.call("open", self.apply_snapshot, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
+
+    def call(self, operation: str, callback=None, *, on_error=None, **payload):
+        error_handler = on_error or self.failed
+        if self.needs_reopen and operation not in ("open", "snapshot", "diagnostics", "p4Login"):
+            error_handler({"message": "Reconnect this project before another operation."}); return
+        try:
+            self.client.request(operation, on_result=callback or self.operation_result, on_error=error_handler, **payload)
+            self.set_status(f"Running: {operation}")
+        except (ValueError, OSError, RuntimeError) as error: error_handler({"message": str(error)})
+
+    def failed(self, value):
+        message = str((value or {}).get("message", value))
+        self.set_status(message); self.log_text(message + "\n")
+        self.owner.notify(self.profile.name, message)
+
+    def disconnected(self, *_):
+        self.ready = False
+        self.finish_history_request()
+        self.update_controls()
+
+    def backend_event(self, kind, value):
+        if kind == "snapshot": self.apply_snapshot(value)
+        elif kind == "progress":
+            self.progress.setValue(max(0, min(1000, int((value.get("fraction") or 0) * 1000))))
+            self.progress.setFormat(value.get("text") or "%p%")
+        elif kind in ("reopenRequired", "loginExpired"):
+            self.finish_history_request()
+            self.needs_reopen = True; self.failed(value); self.update_controls()
+        elif kind in ("error", "fatal", "monitorError", "cancelled"): self.failed(value)
+
+    def apply_snapshot(self, value):
+        if not isinstance(value, dict) or "workspace" not in value: return
+        self.snapshot = value; self.ready = True
+        state = value.get("state") or {}; workspace = value.get("workspace") or {}
+        current = state.get("CurrentChangeNumber", -1)
+        self.overview.setText(f"{value.get('stream') or workspace.get('BranchPath') or 'Branch'}  ·  {value.get('projectFile', '')}\n{workspace.get('ClientName', '')}  ·  Current CL {current if current > 0 else 'not synced'}  ·  Last build {state.get('LastBuiltChangeNumber', 0)}  ·  Last result {state.get('LastSyncResult', 'Unknown')}")
+        color = QColor(value.get("statusPanelColor") or "")
+        self.overview.setStyleSheet(f"background-color: {color.name()}; padding: 8px;" if color.isValid() else "")
+        logo_file = Path(value.get("projectDirectory", "")) / "Build/UnrealGameSync.png"
+        if logo_file.is_file():
+            logo = QPixmap(str(logo_file)); self.logo.setPixmap(logo.scaled(150, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)); self.logo.setVisible(not logo.isNull())
+        else: self.logo.hide()
+        message = value.get("message") or ""; self.message.setVisible(bool(message))
+        if message: self.message.setMarkdown(message)
+        selected_type = self.latest.currentData()
+        self.latest.blockSignals(True); self.latest.clear()
+        for option in value.get("latestChangeTypes") or []: self.latest.addItem(option.get("Description", option.get("Name", "")), option.get("Name"))
+        index = self.latest.findData(selected_type); self.latest.setCurrentIndex(max(0, index)); self.latest.blockSignals(False)
+        self.rows = value.get("changes") or []
+        if self.history_anchor is not None and any(change["number"] < self.history_anchor for change in self.rows):
+            self.history_limit = self.count
+            self.finish_history_request()
+        self.render_rows()
+        for notification in value.get("buildNotifications") or []:
+            if self.notified_builds.get(notification["type"], -1) < notification["change"]:
+                self.owner.notify(self.profile.name + " · " + notification["type"], notification["message"])
+                self.notified_builds[notification["type"]] = notification["change"]
+        self.owner.update_issue_alerts(self, value.get("issueAlerts") or [])
+        self.set_status(f"Perforce: {value.get('perforceStatus', '')}  |  Metadata: {value.get('metadataStatus', '')}")
+        self.owner.update_tab_label(self); self.update_controls()
+
+    def selected_changes(self):
+        return [int(self.table.item(index.row(), 1).data(Qt.ItemDataRole.UserRole)) for index in self.table.selectionModel().selectedRows() if self.table.item(index.row(), 1)]
+
+    def selected_change(self):
+        numbers = self.selected_changes(); return numbers[0] if len(numbers) == 1 else 0
+
+    def sync_double_clicked_change(self, item):
+        if item.data(Qt.ItemDataRole.UserRole) is not None:
+            self.update("sync")
+
+    def visible_change_numbers(self):
+        return [
+            int(item.data(Qt.ItemDataRole.UserRole))
+            for row in range(self.table.rowCount())
+            if (item := self.table.item(row, 1)) is not None
+        ]
+
+    def render_rows(self, *_):
+        selected = set(self.selected_changes())
+        scrollbar = self.table.verticalScrollBar()
+        scroll_position = scrollbar.value()
+        self.table.blockSignals(True)
+        visible = [change for change in self.rows if change_visible(change, self.profile, self.search.text(), self.snapshot.get("excludeChanges"))]
+        show_history_prompt = self.ready and len(self.rows) >= self.history_limit
+        show_footer = self.ready and bool(self.rows)
+        self.history_load_button = None
+        self.table.clearSpans()
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(visible) + int(show_footer))
+        for row, change in enumerate(visible):
+            number = int(change["number"]); details = change.get("details") or {}; summary = change.get("summary") or {}
+            kind = "/".join(label for field, label in (("ContainsCode", "Code"), ("ContainsContent", "Content"), ("ContainsUEFN", "UEFN")) if details.get(field)) or "…"
+            try:
+                submitted = datetime.fromisoformat(change.get("time", "").replace("Z", "+00:00"))
+                if submitted.tzinfo is None: submitted = submitted.replace(tzinfo=timezone.utc)
+                submitted = submitted.astimezone(timezone(timedelta(seconds=self.snapshot.get("serverTimeZoneSeconds") or 0))) if self.profile.time_zone == "server" else submitted.astimezone()
+                time_text = submitted.strftime("%Y-%m-%d %H:%M")
+            except (ValueError, TypeError): time_text = str(change.get("time", ""))
+            badges = summary.get("Badges") or []; cis = ", ".join(f"{badge.get('BuildType')}: {badge.get('Result')}" for badge in badges)
+            star = summary.get("LastStarReview") or {}; starred = star.get("Type") == "Starred" or number in (self.snapshot.get("promotedChanges") or [])
+            current = (self.snapshot.get("state") or {}).get("CurrentChangeNumber") == number
+            verdict = summary.get("Verdict", "Unknown")
+            status = ("CURRENT · " if current else "") + ("★ · " if starred else "") + verdict + " " + ", ".join(summary.get("CurrentUsers") or [])
+            investigation = change.get("investigating") or []
+            if investigation: status += " · Investigating: " + ", ".join(investigation)
+            bisect = (change.get("bisect") or {}).get("State", "")
+            author = change.get("user", "") + (" (robo)" if self.profile.annotate_robomerge and "robomerge" in (change.get("client") or "").casefold() else "")
+            values = [kind, str(number), time_text, author, " ".join((change.get("description") or "").split()), cis, status, bisect]
+            for column, text in enumerate(values):
+                item = QTableWidgetItem(str(text)); item.setData(Qt.ItemDataRole.UserRole, number); item.setToolTip(change.get("description") or "")
+                if current: item.setBackground(QColor("#215e61"))
+                elif verdict == "Bad": item.setForeground(QColor("#e88787"))
+                elif verdict == "Good": item.setForeground(QColor("#72d6c4"))
+                self.table.setItem(row, column, item)
+            if number in selected:
+                for col in range(self.table.columnCount()): self.table.item(row, col).setSelected(True)
+        if show_footer:
+            self.add_history_footer(len(visible), show_history_prompt)
+        self.table.blockSignals(False)
+        scrollbar.setValue(scroll_position)
+        self.selection_changed()
+
+    def add_history_footer(self, row: int, can_load_more: bool):
+        footer = QWidget()
+        bar = QHBoxLayout(footer)
+        bar.setContentsMargins(8, 2, 8, 2)
+        bar.addStretch()
+        bar.addWidget(QLabel(f"Showing {row} of {len(self.rows)} loaded changelists"))
+        if can_load_more:
+            self.history_load_button = QPushButton()
+            self.history_load_button.clicked.connect(self.load_more)
+            bar.addWidget(self.history_load_button)
+            self.update_history_button()
+        bar.addStretch()
+        self.table.setSpan(row, 0, 1, self.table.columnCount())
+        self.table.setRowHeight(row, max(self.table.verticalHeader().defaultSectionSize(), footer.sizeHint().height()))
+        self.table.setCellWidget(row, 0, footer)
+
+    def update_history_button(self):
+        if self.history_load_button is not None:
+            loading = self.history_timer.isActive()
+            self.history_load_button.setText("Loading older changelists…" if loading else "Show more…")
+            self.history_load_button.setAccessibleName("Load more changelists")
+            self.history_load_button.setEnabled(self.ready and not self.needs_reopen and not self.client.busy and not loading)
+
+    def finish_history_request(self):
+        self.history_timer.stop()
+        self.history_anchor = None
+        self.update_history_button()
+
+    def history_request_timed_out(self):
+        self.update_history_button()
+        self.set_status("No older changelists received yet. Use Show more to retry.")
+
+    def history_request_failed(self, error):
+        self.finish_history_request()
+        self.failed(error)
+
+    def selection_changed(self):
+        change = next((change for change in self.rows if change["number"] == self.selected_change()), None)
+        if change is None: self.details.clear(); return
+        summary = change.get("summary") or {}
+        lines = [change.get("description") or "", ""]
+        for comment in summary.get("Comments") or []: lines.append(f"{comment.get('UserName')}: {comment.get('Text')}")
+        links = [f'<a href="ugs-link:{index}">{html.escape(link.get("name") or "Link")}</a>' for index, link in enumerate(change.get("links") or [])]
+        self.details.setHtml('<pre style="white-space:pre-wrap">' + html.escape("\n".join(lines)) + '</pre>' + " · ".join(links))
+
+    def description_link(self, url):
+        if url.scheme() != "ugs-link": return
+        try:
+            row = next(row for row in self.rows if row["number"] == self.selected_change())
+            link = row["links"][int(url.path())]
+            self.linux_action(link.get("name", "Link"), link.get("url", ""), link.get("arguments", ""))
+        except (StopIteration, IndexError, KeyError, ValueError) as error: self.failed({"message": str(error)})
+
+    def linux_action(self, name, program, arguments="", browse=False, directory=""):
+        try:
+            replacement = next((tool for tool in self.owner.store.options.get("linux_tools", []) if tool.get("name") == name), None)
+            if replacement:
+                launch_detached(expanded_command(replacement["command"], self.snapshot, self.selected_change(), arguments), self.snapshot.get("rootDirectory", "")); return True
+            if program.startswith(("https://", "http://", "file://", "ugs://", "p4://", "mailto:")):
+                return QDesktopServices.openUrl(QUrl(program))
+            if browse:
+                return QDesktopServices.openUrl(QUrl.fromLocalFile(program))
+            if Path(program).suffix.casefold() in (".exe", ".msi", ".bat", ".cmd") and sys.platform.startswith("linux"):
+                raise ValueError(f"{name} points to a Windows tool. Configure a Linux custom tool named '{name}' or provide a Linux action in the project configuration.")
+            if not program: raise ValueError("No program is configured for this action.")
+            argv = [program] + (shlex.split(arguments) if arguments else [])
+            launch_detached(argv, directory or self.snapshot.get("rootDirectory", ""))
+            return True
+        except (OSError, ValueError, KeyError) as error: self.failed({"message": str(error)}); return False
+
+    def update_controls(self, *_):
+        idle = not self.client.busy; enabled = self.ready and not self.needs_reopen and idle
+        self.reopen.setEnabled(idle)
+        for widget in (self.sync, self.refresh, self.run, self.options_button, self.build_after, self.run_after, self.ide_after, self.binary): widget.setEnabled(enabled)
+        self.cancel.setEnabled(not idle)
+        self.update_history_button()
+
+    def load_more(self):
+        if not self.ready or self.needs_reopen or self.client.busy or self.history_timer.isActive():
+            return
+        if len(self.rows) < self.history_limit:
+            return
+        self.history_anchor = min(change["number"] for change in self.rows)
+        self.count = max(self.count, len(self.rows) + HISTORY_PAGE_SIZE)
+        self.history_timer.start()
+        self.update_history_button()
+        self.call("refresh", on_error=self.history_request_failed, count=self.count)
+
+    def update(self, mode, latest=False, scheduled=False, **extra):
+        if not self.ready or self.needs_reopen or self.client.busy: return
+        number = self.selected_change() or (self.snapshot.get("state") or {}).get("CurrentChangeNumber", -1)
+        if not latest and mode in ("sync", "single", "content") and self.selected_change() <= 0:
+            self.failed({"message": "Select one changelist."}); return
+        payload = {"mode": mode, "change": number, "configuration": self.profile.configuration, "build": self.profile.build_after and mode in ("sync", "single"), "runAfter": self.profile.run_after, "openIdeAfter": self.profile.ide_after, "generateProjectFiles": self.profile.generate_project_files and mode == "sync", "binaries": self.profile.binaries, "archiveChannels": self.profile.archive_channels, "scheduled": scheduled, **extra}
+        if latest:
+            payload["latestType"] = self.profile.schedule_type if scheduled else self.latest.currentData()
+            payload["visibleChanges"] = self.visible_change_numbers()
+        if not scheduled and mode in ("rebuild", "single", "content"):
+            if QMessageBox.question(self, "Update workspace", f"Run {mode} for CL {number} in this workspace?") != QMessageBox.StandardButton.Yes: return
+        self.call("update", self.update_result, **payload)
+
+    def update_result(self, value):
+        result = value.get("result")
+        self.set_status(value.get("message") or str(result))
+        if result in ("FilesToDelete", "FilesToClobber"):
+            key = "deleteFiles" if result == "FilesToDelete" else "clobberFiles"
+            entries = [{"id": path, "path": path, "action": "Delete" if key == "deleteFiles" else "Overwrite", "selected": bool(selected)} for path, selected in (value.get(key) or {}).items()]
+            dialog = ChoicesDialog("Review changed files", entries, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.call("update", self.update_result, mode="sync", retry=True, conflictToken=value["conflictToken"], **{key: dialog.selected_ids()})
+            return
+        if value.get("launch"): self.start_launch_plan(value["launch"])
+        if value.get("openIde"): self.open_ide()
+        self.owner.notify(self.profile.name, value.get("message", str(result)))
+        self.call("snapshot", self.apply_snapshot)
+
+    def operation_result(self, value):
+        if isinstance(value, dict) and "workspace" in value: self.apply_snapshot(value)
+        else: self.set_status(json.dumps(value, ensure_ascii=False))
+
+    def launch_editor(self): self.call("launch", self.start_launch_plan)
+
+    def start_launch_plan(self, value, reviewed=False):
+        if value.get("prompt") and not reviewed:
+            self.edit_editor_arguments(after=lambda: self.call("launch", lambda plan: self.start_launch_plan(plan, reviewed=True))); return
+        try: launch_detached([value["executable"], *(value.get("arguments") or [])], value.get("directory", ""))
+        except (OSError, KeyError) as error: self.failed({"message": str(error)})
+
+    def open_ide(self):
+        try:
+            template = self.owner.store.options.get("ide", "")
+            if not template: raise ValueError("Set your Linux IDE command in Application settings.")
+            launch_detached(expanded_command(template, self.snapshot, self.selected_change()), self.snapshot.get("rootDirectory", ""))
+        except (ValueError, KeyError, OSError) as error: self.failed({"message": str(error)})
+
+    def open_p4v(self, change=False):
+        workspace = self.snapshot.get("workspace") or {}
+        try:
+            argv = tokens(self.owner.store.options.get("p4v", "p4v"))
+            for flag, key in (("-p", "ServerAndPort"), ("-u", "UserName"), ("-c", "ClientName")):
+                if workspace.get(key): argv += [flag, workspace[key]]
+            if change and self.selected_change(): argv += ["-cmd", f"change {self.selected_change()}"]
+            launch_detached(argv, self.snapshot.get("rootDirectory", ""))
+        except (ValueError, OSError) as error: self.failed({"message": str(error)})
+
+    def terminal(self, operation="login"):
+        try:
+            workspace = self.snapshot.get("workspace") or {}
+            argv = tokens(self.owner.store.options["terminal"])
+            p4 = tokens(self.owner.store.options["p4"])
+            for flag, key, fallback in (("-p", "ServerAndPort", self.profile.server), ("-u", "UserName", self.profile.user), ("-c", "ClientName", self.profile.client)):
+                if workspace.get(key) or fallback: p4 += [flag, workspace.get(key) or fallback]
+            folder = self.snapshot.get("rootDirectory") or str(Path(self.profile.directory).parent if Path(self.profile.directory).is_file() else Path(self.profile.directory))
+            launch_detached(argv + ["--workdir", folder, "--hold", "-e", *p4, operation], folder)
+        except (ValueError, OSError) as error: self.failed({"message": str(error)})
+
+    def show_options(self):
+        menu = QMenu(self)
+        def action(label, callback, checked=None):
+            item = menu.addAction(label)
+            if checked is not None: item.setCheckable(True); item.setChecked(checked)
+            item.triggered.connect(callback); return item
+        action("Sync filters…", self.edit_filters)
+        action("Build steps…", self.edit_steps)
+        steps = menu.addMenu("Run a build step")
+        for step in self.snapshot.get("buildSteps") or []:
+            item = steps.addAction(step.get("Description") or str(step.get("UniqueId")))
+            item.triggered.connect(lambda checked=False, identifier=step["UniqueId"]: self.update("build", steps=[identifier], runAfter=False, openIdeAfter=False))
+        action("Editor command line arguments…", self.edit_editor_arguments)
+        action("Precompiled archive channels…", self.edit_archives)
+        action("Disable archives for this project", lambda checked: self.call("configure", self.apply_snapshot, archivesDeactivated=checked), bool((self.snapshot.get("project") or {}).get("ArchivesDeactivated")))
+        action("Project settings…", lambda: self.owner.edit_profile(self))
+        action("Scheduled sync…", self.edit_schedule)
+        builds = menu.addMenu("Editor build configuration")
+        for name in ("Debug", "DebugGame", "Development"):
+            item = builds.addAction(name); item.setCheckable(True); item.setChecked(name == self.profile.configuration); item.triggered.connect(lambda checked=False, value=name: self.set_configuration(value))
+        action("Generate project files after sync", lambda checked: self.preference("generate_project_files", checked), self.profile.generate_project_files)
+        global_settings = self.snapshot.get("global") or {}
+        for title, key, payload in (("Auto-resolve conflicts", "AutoResolveConflicts", "autoResolve"), ("Always overwrite modified files", "AlwaysClobberFiles", "alwaysClobber"), ("Always delete removed files", "AlwaysDeleteFiles", "alwaysDelete")):
+            action(title, lambda checked, k=payload: self.call("configure", self.apply_snapshot, **{k: checked}), bool(global_settings.get(key)))
+        action("Advanced sync settings…", self.advanced_settings)
+        action("Import snapshot settings…", self.snapshot_settings)
+        action("Select snapshot platforms…", self.snapshot_platforms)
+        action("Sync UEFN base content", lambda checked: self.call("configure", self.apply_snapshot, syncBaseContent=checked), bool((self.snapshot.get("workspace") or {}).get("SyncBaseContent")))
+        action("Show automated changes", lambda checked: (self.preference("show_automated", checked), self.render_rows()), self.profile.show_automated)
+        action("Show unreviewed changes", lambda checked: (self.preference("show_unreviewed", checked), self.render_rows()), self.profile.show_unreviewed)
+        robo = menu.addMenu("Robomerge changes")
+        for value in ("all", "badged", "none"):
+            item = robo.addAction(value.title()); item.setCheckable(True); item.setChecked(self.profile.robomerge == value); item.triggered.connect(lambda checked=False, v=value: (self.preference("robomerge", v), self.render_rows()))
+        annotate = robo.addAction("Annotate authors"); annotate.setCheckable(True); annotate.setChecked(self.profile.annotate_robomerge); annotate.triggered.connect(lambda checked: (self.preference("annotate_robomerge", checked), self.render_rows()))
+        action("Use server times", lambda checked: (self.preference("time_zone", "server" if checked else "local"), self.render_rows()), self.profile.time_zone == "server")
+        menu.addSeparator()
+        action("Build", lambda: self.update("build")); action("Rebuild", lambda: self.update("rebuild")); action("Generate project files", lambda: self.update("projectFiles")); action("Clean workspace…", self.clean_workspace)
+        action("Switch project / stream…", self.switch_project)
+        action("SDK information…", self.sdk_dialog)
+        action("Tools…", self.tools_dialog)
+        action("Build issues / health…", self.build_issues)
+        action("Build issue notification settings…", self.issue_notification_settings)
+        action("Open in IDE", self.open_ide); action("Open in P4V", self.open_p4v); action("Open project folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.snapshot.get("projectDirectory", ""))))
+        action("Perforce login…", self.perforce_login); action("Perforce SSO / terminal login…", lambda: self.terminal("login")); action("Perforce trust…", lambda: self.terminal("trust"))
+        action("Sign in to Horde…", lambda: self.call("login"))
+        action("Diagnostics…", lambda: self.call("diagnostics", lambda value: JSONDialog("UGS diagnostics", value, self).exec()))
+        action("Save visible log…", self.save_log)
+        menu.exec(self.options_button.mapToGlobal(self.options_button.rect().bottomLeft()))
+
+    def set_configuration(self, value):
+        def saved(snapshot): self.preference("configuration", value); self.apply_snapshot(snapshot)
+        self.call("configure", saved, configuration=value)
+
+    def set_binaries(self, value):
+        def saved(snapshot): self.preference("binaries", value); self.apply_snapshot(snapshot)
+        def failed(error):
+            self.binary.blockSignals(True); self.binary.setChecked(self.profile.binaries); self.binary.blockSignals(False); self.failed(error)
+        if not self.ready or self.needs_reopen or self.client.busy:
+            failed({"message": "Reconnect this project and finish active work before changing archives."}); return
+        try: self.client.request("configure", on_result=saved, on_error=failed, binariesEnabled=value)
+        except (ValueError, OSError, RuntimeError) as error: failed({"message": str(error)})
+
+    def perforce_login(self):
+        if self.client.busy: return
+        password, accepted = QInputDialog.getText(self, "Perforce login", f"Password for {self.profile.user or 'P4USER'} at {self.profile.server or 'P4PORT'}", QLineEdit.EchoMode.Password)
+        if accepted: self.call("p4Login", lambda _: self.connect_backend(), server=self.profile.server, user=self.profile.user, password=password)
+
+    def edit_filters(self):
+        dialog = FilterDialog(self.snapshot, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, **dialog.payload())
+
+    def edit_steps(self):
+        dialog = BuildStepsDialog(self.snapshot, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, **dialog.payload())
+
+    def edit_editor_arguments(self, after=None):
+        dialog = QDialog(self); dialog.setWindowTitle("Editor command line arguments"); dialog.resize(750, 500)
+        layout = QVBoxLayout(dialog); table = QTableWidget(0, 3); table.setHorizontalHeaderLabels(["Enabled", "Argument", "Locked by project"]); table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        def add(rule=None):
+            rule = rule or {"Name": "", "Enabled": True, "Locked": False}
+            row = table.rowCount(); table.insertRow(row)
+            check = QCheckBox(); check.setChecked(bool(rule.get("Enabled"))); check.setEnabled(not rule.get("Locked")); table.setCellWidget(row, 0, check)
+            text = QTableWidgetItem(rule.get("Name", ""))
+            if rule.get("Locked"): text.setFlags(text.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(row, 1, text); locked = QTableWidgetItem("Yes" if rule.get("Locked") else "No"); locked.setFlags(locked.flags() & ~Qt.ItemFlag.ItemIsEditable); table.setItem(row, 2, locked)
+        for rule in self.snapshot.get("editorArgumentRules") or []: add(rule)
+        prompt = QCheckBox("Prompt for arguments before launching the editor"); prompt.setChecked(bool(self.snapshot.get("editorArgumentsPrompt"))); layout.addWidget(prompt)
+        layout.addWidget(table); button_row = QHBoxLayout(); plus = QPushButton("Add argument"); plus.clicked.connect(lambda: add()); button_row.addWidget(plus)
+        remove = QPushButton("Remove"); remove.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 and table.item(table.currentRow(), 2).text() != "Yes" else None); button_row.addWidget(remove); layout.addLayout(button_row)
+        def move(delta):
+            row = table.currentRow(); target = row + delta
+            if row < 0 or not 0 <= target < table.rowCount(): return
+            values = [(table.item(index, 1).text(), table.cellWidget(index, 0).isChecked(), table.item(index, 2).text() == "Yes") for index in (row, target)]
+            for index, (name, enabled, locked) in zip((target, row), values):
+                table.item(index, 1).setText(name); table.item(index, 1).setFlags(table.item(index, 1).flags() & ~Qt.ItemFlag.ItemIsEditable if locked else table.item(index, 1).flags() | Qt.ItemFlag.ItemIsEditable)
+                table.cellWidget(index, 0).setChecked(enabled); table.cellWidget(index, 0).setEnabled(not locked); table.item(index, 2).setText("Yes" if locked else "No")
+            table.setCurrentCell(target, 1)
+        up = QPushButton("Move up"); up.clicked.connect(lambda: move(-1)); button_row.addWidget(up)
+        down = QPushButton("Move down"); down.clicked.connect(lambda: move(1)); button_row.addWidget(down)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel); buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            rules = [{"Name": table.item(row, 1).text(), "Enabled": table.cellWidget(row, 0).isChecked()} for row in range(table.rowCount())]
+            def saved(snapshot):
+                self.profile.editor_arguments = []; self.owner.save(); self.apply_snapshot(snapshot)
+                if callable(after): after()
+            self.call("configure", saved, editorArgumentOverrides=rules, editorArgumentsPrompt=prompt.isChecked())
+
+    def sdk_dialog(self):
+        def display(value):
+            dialog = QDialog(self); dialog.setWindowTitle("Project SDK information"); dialog.resize(850, 550); layout = QVBoxLayout(dialog)
+            table = QTableWidget(0, 3); table.setHorizontalHeaderLabels(["Category", "Description", "Actions"]); table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            for entry in value.get("items") or []:
+                row = table.rowCount(); table.insertRow(row); table.setItem(row, 0, QTableWidgetItem(entry["category"])); table.setItem(row, 1, QTableWidgetItem(entry["description"]))
+                panel = QWidget(); actions = QHBoxLayout(panel); actions.setContentsMargins(0, 0, 0, 0)
+                for action in entry.get("actions") or []:
+                    button = QPushButton(action["name"]); button.clicked.connect(lambda checked=False, item=action: self.linux_action(item["name"], item["program"], item["arguments"], item["browse"])); actions.addWidget(button)
+                table.setCellWidget(row, 2, panel)
+            layout.addWidget(table); buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close); buttons.rejected.connect(dialog.reject); layout.addWidget(buttons); dialog.exec()
+        self.call("sdk", display)
+
+    def edit_archives(self):
+        scope, accepted = QInputDialog.getItem(self, "Archive settings scope", "Edit:", ["Project override", "Global defaults"], 0, False)
+        if not accepted: return
+        def choose(value):
+            self.snapshot["archives"] = value
+            data = dict(self.snapshot)
+            data["archiveSettings"] = (self.snapshot.get("project") or {}).get("Archives", []) if scope == "Project override" else self.snapshot.get("globalArchives", [])
+            dialog = ArchiveDialog(data, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                payload = dialog.payload()
+                if scope == "Global defaults": payload = {"globalArchives": payload["archives"]}
+                def saved(snapshot):
+                    self.profile.archive_channels = []; self.owner.save(); self.apply_snapshot(snapshot)
+                self.call("configure", saved, **payload)
+        self.call("archives", choose)
+
+    def edit_schedule(self):
+        dialog = ScheduleDialog(self.profile, self, self.snapshot.get("latestChangeTypes"))
+        if dialog.exec() == QDialog.DialogCode.Accepted: dialog.apply(self.profile); self.owner.save()
+
+    def advanced_settings(self):
+        value = {"perforceOptions": (self.snapshot.get("global") or {}).get("Perforce", {}), "autoResolve": (self.snapshot.get("global") or {}).get("AutoResolveConflicts", True)}
+        dialog = JSONDialog("Advanced sync settings", value, self, editable=True)
+        if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, **dialog.value())
+
+    def snapshot_settings(self):
+        dialog = JSONDialog("Snapshot import settings", {"snapshots": self.snapshot.get("snapshots") or [], "snapshotHost": self.snapshot.get("snapshotHost", ""), "snapshotNamespace": self.snapshot.get("snapshotNamespace", "")}, self, editable=True)
+        if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, **dialog.value())
+
+    def snapshot_platforms(self):
+        def choose(value):
+            platforms = value["platforms"]
+            entries = [{"id": str(index), "path": f"{item['Platform']} {item['Runtime']}", "selected": item["selected"]} for index, item in enumerate(platforms)]
+            dialog = ChoicesDialog("Import snapshots on subsequent syncs", entries, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                selected = [{"Platform": platforms[int(index)]["Platform"], "Runtime": platforms[int(index)]["Runtime"]} for index in dialog.selected_ids()]
+                self.call("configure", self.apply_snapshot, snapshots=selected, snapshotHost=value["host"], snapshotNamespace=value["ns"])
+        self.call("snapshotPlatforms", choose, interactive=True)
+
+    def tools_dialog(self):
+        def choose(value):
+            entries = [{"id": str(tool["Id"]), "path": tool["Name"], "action": tool.get("Description", ""), "selected": tool.get("enabled", False)} for tool in value.get("tools") or []]
+            dialog = ChoicesDialog("Install / update configured tools", entries, self)
+            links = QPushButton("Launch installed tool…")
+            def show_links():
+                menu = QMenu(dialog)
+                for tool in value.get("tools") or []:
+                    if not tool.get("path"): continue
+                    for link in (tool.get("settings") or {}).get("StatusPanelLinks") or []:
+                        item = menu.addAction(tool["Name"] + " · " + link["Label"])
+                        item.triggered.connect(lambda checked=False, name=tool["Name"], label=link["Label"]: self.call("toolLink", lambda plan: self.linux_action(plan["name"], plan["program"], plan["arguments"], directory=plan["directory"]), name=name, label=label))
+                if menu.isEmpty(): QMessageBox.information(dialog, "Tool links", "No installed tools publish a status-panel launch link.")
+                else: menu.exec(links.mapToGlobal(links.rect().bottomLeft()))
+            links.clicked.connect(show_links); dialog.layout().insertWidget(1, links)
+            if dialog.exec() == QDialog.DialogCode.Accepted: self.call("tools", enabled=dialog.selected_ids(), update=True)
+        self.call("tools", choose)
+
+    def build_issues(self, issue=0):
+        from .issues import IssuesDialog
+        IssuesDialog(self, issue).exec()
+
+    def issue_notification_settings(self):
+        from .issues import IssueNotificationSettings
+        dialog = IssueNotificationSettings(self.snapshot.get("notificationSettings") or {}, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, notificationSettings=dialog.value())
+
+    def clean_workspace(self):
+        def choose(value):
+            dialog = ChoicesDialog("Clean workspace — review files", value["candidates"], self)
+            if dialog.exec() == QDialog.DialogCode.Accepted: self.call("cleanExecute", token=value["token"], ids=dialog.selected_ids())
+        self.call("cleanScan", choose)
+
+    def switch_project(self):
+        value, accepted = QInputDialog.getText(self, "Switch project or stream", "Project name/path or //depot/stream:")
+        if accepted and value.strip():
+            if QMessageBox.question(self, "Switch workspace", "Switch this workspace's project or stream? Opened files will be checked by UGS.") == QMessageBox.StandardButton.Yes:
+                def switched(_):
+                    self.profile.directory = self.snapshot.get("rootDirectory") or self.profile.directory
+                    self.profile.client_project = ""
+                    self.owner.save(); self.connect_backend()
+                self.call("cli", switched, arguments=["switch", value.strip()])
+
+    def metadata(self, action):
+        number = self.selected_change()
+        if not number: return
+        payload = {"action": action, "change": number}
+        if action == "comment":
+            row = next((row for row in self.rows if row["number"] == number), {})
+            comments = (row.get("summary") or {}).get("Comments") or []
+            user = (self.snapshot.get("workspace") or {}).get("UserName", "")
+            previous = next((comment.get("Text", "") for comment in comments if comment.get("UserName", "").casefold() == user.casefold()), "")
+            text, accepted = QInputDialog.getMultiLineText(self, "Comment on changelist", f"Shared comment on CL {number}:", previous)
+            if not accepted: return
+            payload["text"] = text
+        self.call("metadata", lambda _: self.set_status("Update queued for the metadata service; see its connection status."), **payload)
+
+    def context_menu(self, point):
+        clicked_row = self.table.rowAt(point.y())
+        if clicked_row >= 0 and self.table.item(clicked_row, 1) is None:
+            return
+        selected = self.selected_changes()
+        if not selected: return
+        menu = QMenu(self)
+        def add(label, callback, enabled=True):
+            item = menu.addAction(label); item.setEnabled(enabled and not self.client.busy); item.triggered.connect(callback)
+        one = len(selected) == 1
+        add("Sync", lambda: self.update("sync"), one); add("Sync content only", lambda: self.update("content"), one); add("Sync just this change", lambda: self.update("single"), one)
+        current = one and selected[0] == (self.snapshot.get("state") or {}).get("CurrentChangeNumber")
+        add("Launch editor", self.launch_editor, current); add("Build", lambda: self.update("build"), current); add("Rebuild", lambda: self.update("rebuild"), current); add("Generate project files", lambda: self.update("projectFiles"), current)
+        menu.addSeparator()
+        for label, action in (("Mark good", "Good"), ("Mark bad", "Bad"), ("Withdraw review", "Unknown"), ("Leave / edit comment…", "comment"), ("Start investigating", "investigate"), ("Finish investigating", "resolve"), ("Add star", "Starred"), ("Remove star", "Unstarred")):
+            add(label, lambda checked=False, value=action: self.metadata(value), one and bool(self.snapshot.get("apiUrl")))
+        bisect = menu.addMenu("Bisect")
+        for state in ("Include", "Exclude", "Pass", "Fail", "Clear"):
+            item = bisect.addAction(state); item.triggered.connect(lambda checked=False, value=state: self.call("bisect", self.apply_snapshot, changes=selected, state=value))
+        item = bisect.addAction("Sync next candidate"); item.triggered.connect(self.sync_bisect)
+        menu.addSeparator(); add("Copy changelist", lambda: QApplication.clipboard().setText(str(selected[0])), one); add("More info in P4V", lambda: self.open_p4v(True), one)
+        badges = menu.addMenu("Build logs / badges")
+        row = next((row for row in self.rows if row["number"] == selected[0]), {})
+        for badge in (row.get("summary") or {}).get("Badges") or []:
+            url = badge.get("Url") or ""
+            item = badges.addAction(f"{badge.get('BuildType')} — {badge.get('Result')}"); item.setEnabled(bool(url)); item.triggered.connect(lambda checked=False, link=url: QDesktopServices.openUrl(QUrl(link)))
+        for link in row.get("links") or []:
+            item = menu.addAction(link.get("name") or "Project link"); item.triggered.connect(lambda checked=False, entry=link: self.linux_action(entry.get("name", "Link"), entry.get("url", ""), entry.get("arguments", "")))
+        menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def sync_bisect(self):
+        entries = (self.snapshot.get("state") or {}).get("BisectChanges") or []
+        passing = max((item["Change"] for item in entries if item["State"] == "Pass"), default=-1)
+        failing = min((item["Change"] for item in entries if item["State"] == "Fail" and item["Change"] > passing), default=2**31)
+        candidates = sorted(item["Change"] for item in entries if item["State"] == "Include" and passing < item["Change"] < failing)
+        if not candidates: self.failed({"message": "No included bisect candidates remain between the pass/fail bounds."}); return
+        self.call("update", self.update_result, mode="sync", change=candidates[len(candidates) // 2], generateProjectFiles=self.profile.generate_project_files, build=self.profile.build_after)
+
+    def log_text(self, text):
+        self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(text)
+        if self.log.document().characterCount() > 1_000_000:
+            cursor = QTextCursor(self.log.document()); cursor.setPosition(0); cursor.setPosition(200_000, QTextCursor.MoveMode.KeepAnchor); cursor.removeSelectedText()
+
+    def save_log(self):
+        filename, _ = QFileDialog.getSaveFileName(self, "Save visible log", "ugs-log.txt")
+        if filename:
+            try: Path(filename).write_text(self.log.toPlainText(), encoding="utf-8")
+            except OSError as error: self.failed({"message": str(error)})
+
+
+class DesktopWindow(QMainWindow):
+    def __init__(self, store: DesktopStore | None = None, auto_open=False):
+        super().__init__()
+        self.store = store or DesktopStore(); self.closing = False; self.retired = []; self.update_worker = None
+        self.issue_alerts = {}; self.issue_dismissed = {}
+        self.setWindowTitle(APP_NAME); self.resize(1450, 950)
+        self.setWindowIcon(QIcon(str(APP_ICON)))
+        self.tabs = QTabWidget(); self.tabs.setTabsClosable(True); self.tabs.tabCloseRequested.connect(self.close_tab); self.setCentralWidget(self.tabs)
+        self.empty = QLabel("Open an Unreal project to begin.\nThe matching source-built UGS backend handles project discovery, sync and builds."); self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter); self.tabs.addTab(self.empty, "Getting started")
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip(APP_NAME)
+        tray_menu = QMenu(); tray_menu.addAction("Show", self.showNormal); tray_menu.addAction("Quit", self.quit_app); self.tray.setContextMenu(tray_menu); self.tray.activated.connect(lambda *_: self.showNormal()); self.tray.show()
+        self.menu_ui()
+        self.scheduler = QTimer(self); self.scheduler.setInterval(20_000); self.scheduler.timeout.connect(self.tick_schedules); self.scheduler.start()
+        from .automation import AutomationController
+        self.automation = AutomationController(self); self.automation.configure()
+        if self.store.load_error: QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Settings could not be loaded", self.store.load_error))
+        if auto_open:
+            for profile in self.store.profiles:
+                if profile.is_open: self.open_profile(profile)
+
+    def menu_ui(self):
+        self.menuBar().clear(); file = self.menuBar().addMenu("Project")
+        file.addAction("Open project / workspace…", self.add_project); file.addAction("Create / initialize workspace…", self.initialize_workspace)
+        file.addAction("Perforce login…", lambda: self.tabs.currentWidget().perforce_login() if isinstance(self.tabs.currentWidget(), WorkspacePane) else None)
+        file.addAction("Perforce SSO / terminal login…", lambda: self.tabs.currentWidget().terminal("login") if isinstance(self.tabs.currentWidget(), WorkspacePane) else None)
+        file.addAction("Perforce trust…", lambda: self.tabs.currentWidget().terminal("trust") if isinstance(self.tabs.currentWidget(), WorkspacePane) else None)
+        recent = file.addMenu("Recent projects")
+        for profile in self.store.profiles:
+            if profile.recent: recent.addAction(profile.name, lambda checked=False, value=profile: self.open_profile(value))
+        recent.addSeparator(); recent.addAction("Clear recent list", self.clear_recent)
+        file.addSeparator(); file.addAction("Application settings…", self.preferences); file.addAction("Linux custom tools…", self.custom_tools); file.addAction("Check for updates…", self.check_updates); file.addAction("Quit", self.quit_app)
+        help_menu = self.menuBar().addMenu("Help"); help_menu.addAction("About", lambda: QMessageBox.information(self, APP_NAME, "Native Qt desktop with a source-built Epic UGS core.\nEpic source/binaries retain the Unreal Engine license.\nLinux desktop integrations replace Windows-specific tools."))
+
+    def save(self):
+        try: self.store.save()
+        except (OSError, ValueError) as error: QMessageBox.warning(self, "Settings could not be saved", str(error))
+
+    def add_project(self):
+        dialog = WorkspaceDialog(DesktopProfile(), self, self.store.options.get("bridge", ""))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            profile = dialog.value()
+            if not Path(profile.directory).exists(): QMessageBox.warning(self, "Project", "Choose an existing project file or initialized UGS folder."); return
+            self.store.profiles.append(profile); self.save(); self.menu_ui(); self.open_profile(profile)
+
+    def open_profile(self, profile, connect=True):
+        profile.is_open = True; profile.recent = True
+        for index in range(self.tabs.count()):
+            widget = self.tabs.widget(index)
+            if isinstance(widget, WorkspacePane) and widget.profile.id == profile.id: self.tabs.setCurrentIndex(index); return widget
+        if self.tabs.indexOf(self.empty) >= 0: self.tabs.removeTab(self.tabs.indexOf(self.empty))
+        pane = WorkspacePane(self, profile); self.tabs.addTab(pane, profile.name); self.tabs.setCurrentWidget(pane)
+        if profile in self.store.profiles and not self.store.load_error: self.save(); self.menu_ui()
+        if connect: QTimer.singleShot(0, pane.connect_backend)
+        return pane
+
+    def clear_recent(self):
+        for profile in self.store.profiles: profile.recent = False
+        self.save(); self.menu_ui()
+
+    def update_tab_label(self, pane):
+        snapshot = pane.snapshot; kind = self.store.options.get("tab_label", "Project")
+        name = {"Stream": snapshot.get("stream"), "Workspace": (snapshot.get("workspace") or {}).get("ClientName"), "Root": snapshot.get("rootDirectory"), "Project": pane.profile.name}.get(kind) or pane.profile.name
+        index = self.tabs.indexOf(pane)
+        if index >= 0: self.tabs.setTabText(index, name)
+
+    def edit_profile(self, pane):
+        dialog = WorkspaceDialog(pane.profile, self, self.store.options.get("bridge", ""))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            updated = dialog.value(); index = self.store.profiles.index(pane.profile); self.store.profiles[index] = updated; pane.profile = updated
+            self.save(); self.menu_ui(); pane.connect_backend()
+
+    def preferences(self):
+        dialog = PreferencesDialog(self.store.options, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.store.options = dialog.value(); self.save(); self.configure_autostart(); self.automation.configure()
+            for index in range(self.tabs.count()):
+                pane = self.tabs.widget(index)
+                if isinstance(pane, WorkspacePane): self.update_tab_label(pane)
+
+    def custom_tools(self):
+        dialog = JSONDialog("Linux tool commands", self.store.options.get("linux_tools") or [], self, editable=True)
+        if dialog.exec() != QDialog.DialogCode.Accepted: return
+        tools = dialog.value()
+        if not isinstance(tools, list) or any(not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not isinstance(tool.get("command"), str) for tool in tools):
+            QMessageBox.warning(self, "Tools", 'Use a list of objects with "name" and "command" fields. Commands support {project}, {root}, {change}.'); return
+        self.store.options["linux_tools"] = tools; self.save()
+        menu = QMenu(self)
+        for tool in tools: menu.addAction(tool["name"], lambda value=tool: self.run_custom_tool(value))
+        if tools: menu.exec(self.mapToGlobal(self.rect().center()))
+
+    def check_updates(self, download=False):
+        if self.update_worker and self.update_worker.isRunning():
+            if download: QTimer.singleShot(50, lambda: self.check_updates(True))
+            return
+        from .updater import UpdateWorker
+        key = "update_preview" if self.store.options.get("preview_builds") else "update_stable"
+        url = self.store.options.get(key, "")
+        if not url:
+            QMessageBox.information(self, "Distribution not configured", "Set your team's stable or preview Linux package manifest URL in Application settings. The distribution must contain this frontend and its matching backend."); return
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kubuntu-ugs"
+        p4_command = tokens(self.store.options.get("p4", "p4"))
+        pane = self.tabs.currentWidget()
+        if isinstance(pane, WorkspacePane):
+            workspace = pane.snapshot.get("workspace") or {}
+            for flag, key, default in (("-p", "ServerAndPort", pane.profile.server), ("-u", "UserName", pane.profile.user)):
+                if workspace.get(key) or default: p4_command += [flag, workspace.get(key) or default]
+        worker = UpdateWorker(url, cache, download, self, p4_command=p4_command); self.update_worker = worker
+        worker.failed.connect(lambda message: QMessageBox.warning(self, "Update failed", message))
+        def ready(result):
+            version = result["manifest"]["version"]
+            if not download:
+                from . import __version__
+                if version == __version__: QMessageBox.information(self, "Up to date", f"This channel is already at {version}."); return
+                if QMessageBox.question(self, "Package update", f"Download and verify Linux package {version}?") == QMessageBox.StandardButton.Yes:
+                    QTimer.singleShot(0, lambda: self.check_updates(True))
+            else:
+                directory = Path(result["directory"])
+                if QMessageBox.question(self, "Update ready", f"Package {version} is downloaded and its SHA-256 verified. Close UGS and open the installer in Konsole?") != QMessageBox.StandardButton.Yes: return
+                if any(isinstance(self.tabs.widget(index), WorkspacePane) and self.tabs.widget(index).client.busy for index in range(self.tabs.count())):
+                    QMessageBox.information(self, "Finish active work", f"Finish or cancel active workspace operations, then run:\nbash {directory / 'install.sh'}"); return
+                try:
+                    argv = tokens(self.store.options["terminal"]) + ["--hold", "-e", "bash", str(directory / "install.sh")]
+                    prefix = os.environ.get("UGS_INSTALL_PREFIX")
+                    if prefix: argv += ["--prefix", prefix]
+                    launch_detached(argv, str(directory)); self.quit_app()
+                except (ValueError, OSError) as error: QMessageBox.warning(self, "Installer could not start", str(error))
+        worker.completed.connect(ready); worker.start()
+
+    def run_custom_tool(self, tool):
+        pane = self.tabs.currentWidget()
+        if not isinstance(pane, WorkspacePane) or not pane.ready: return
+        try: launch_detached(expanded_command(tool["command"], pane.snapshot, pane.selected_change()), pane.snapshot.get("rootDirectory", ""))
+        except (ValueError, KeyError, OSError) as error: QMessageBox.warning(self, "Tool could not start", str(error))
+
+    def initialize_workspace(self):
+        class InitializationDialog(QDialog):
+            def reject(inner):
+                if process.state() == QProcess.ProcessState.NotRunning: super().reject()
+                else: output.appendPlainText("Wait for initialization to finish before closing.")
+            def closeEvent(inner, event):
+                if process.state() != QProcess.ProcessState.NotRunning:
+                    output.appendPlainText("Wait for initialization to finish before closing."); event.ignore()
+                else: super().closeEvent(event)
+        dialog = InitializationDialog(self); dialog.setWindowTitle("Create / initialize UGS workspace"); layout = QVBoxLayout(dialog); form = QFormLayout(); fields = {}
+        for key, label, placeholder in (("directory", "Working directory", "/home/you/work/Main"), ("stream", "Stream (blank for existing workspace)", "//Depot/Main"), ("server", "Server", "ssl:server:1666"), ("user", "User", ""), ("client", "Client name", ""), ("project", "Project name or relative path", "Game/Game.uproject")):
+            edit = QLineEdit(); edit.setPlaceholderText(placeholder); fields[key] = edit; form.addRow(label, edit)
+        def browse_streams():
+            from .discovery import PerforceBrowser
+            browser = PerforceBrowser(fields["server"].text(), fields["user"].text(), streams=True, launcher=self.store.options.get("bridge", ""), parent=dialog)
+            if browser.exec() == QDialog.DialogCode.Accepted and browser.chosen:
+                for key in ("server", "user"): fields[key].setText(browser.chosen[key])
+                fields["stream"].setText(browser.chosen["name"])
+        browse = QPushButton("Browse server streams…"); browse.clicked.connect(browse_streams); form.addRow(browse)
+        layout.addLayout(form); output = QPlainTextEdit(); output.setReadOnly(True); layout.addWidget(output)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel); layout.addWidget(buttons)
+        process = QProcess(dialog); process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels); process.readyReadStandardOutput.connect(lambda: output.appendPlainText(bytes(process.readAllStandardOutput()).decode("utf-8", "replace")))
+        def run():
+            if process.state() != QProcess.ProcessState.NotRunning: return
+            values = {key: field.text().strip() for key, field in fields.items()}
+            root = Path(values["directory"]).expanduser()
+            if not values["directory"] or not root.is_absolute(): QMessageBox.warning(dialog, "Directory", "Enter an absolute local workspace directory."); return
+            try:
+                root.mkdir(parents=True, exist_ok=True); values["directory"] = str(root)
+                command = tokens(self.store.options.get("bridge") or default_bridge()) + ["--cli", "init"]
+                if values["stream"]: command.append(values["stream"])
+                for key, option in (("server", "Server"), ("user", "User"), ("client", "Client"), ("project", "Project")):
+                    if values[key]: command.append(f"-{option}={values[key]}")
+                command.append(f'-ClientRoot={values["directory"]}')
+                process.setWorkingDirectory(values["directory"]); process.setStandardInputFile(QProcess.nullDevice()); process.start(command[0], command[1:])
+                buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+            except (ValueError, OSError) as error: QMessageBox.warning(dialog, "Command", str(error))
+        process.finished.connect(lambda code, _: (buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True), output.appendPlainText(f"\nExit {code}. Open the initialized folder from Project → Open project.")))
+        process.errorOccurred.connect(lambda _: (buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True), output.appendPlainText(process.errorString())))
+        buttons.accepted.connect(run); buttons.rejected.connect(lambda: dialog.reject() if process.state() == QProcess.ProcessState.NotRunning else output.appendPlainText("Wait for initialization to finish before closing."))
+        dialog.resize(800, 620); dialog.exec()
+
+    def tick_schedules(self):
+        if self.automation.busy or QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None: return
+        now = datetime.now()
+        for profile in self.store.profiles:
+            if not schedule_due(profile, now): continue
+            pane = self.open_profile(profile)
+            if pane.ready and not pane.client.busy:
+                profile.schedule_last = now.date().isoformat(); self.save(); pane.update("sync", latest=True, scheduled=True)
+
+    def notify(self, title, message):
+        if self.store.options.get("notifications") and self.tray.isSystemTrayAvailable(): self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 8000)
+
+    def update_issue_alerts(self, pane, alerts):
+        if self.closing or self.tabs.indexOf(pane) < 0: return
+        from .issues import IssueAlert
+        active = set()
+        for alert in alerts:
+            key = (pane.snapshot.get("apiUrl"), alert["user"], alert["issue"]["Id"]); active.add(key)
+            remaining = alert["reason"] & ~self.issue_dismissed.get(key, 0)
+            if not remaining or not self.store.options.get("notifications"): continue
+            alert = {**alert, "reason": remaining}
+            if key in self.issue_alerts: self.issue_alerts[key].update_alert(alert)
+            else:
+                window = IssueAlert(pane, alert, key); self.issue_alerts[key] = window; window.show()
+                area = self.screen().availableGeometry(); window.move(area.right() - window.width() - 20, max(area.top(), area.bottom() - (len(self.issue_alerts) * (window.height() + 10))))
+        for key, window in list(self.issue_alerts.items()):
+            if window.pane is pane and key not in active: window.reject()
+
+    def configure_autostart(self):
+        if not sys.platform.startswith("linux"): return
+        path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart/kubuntu-ugs.desktop"
+        if self.store.options.get("startup"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            from shutil import which
+            executable = which("kubuntu-ugs") or str(Path(sys.executable).parent / "kubuntu-ugs")
+            escaped = executable.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+            path.write_text(f'[Desktop Entry]\nType=Application\nName={APP_NAME}\nExec="{escaped}"\nTerminal=false\n', encoding="utf-8")
+        elif path.is_file(): path.unlink()
+
+    def close_tab(self, index):
+        pane = self.tabs.widget(index)
+        if not isinstance(pane, WorkspacePane): return
+        if pane.client.busy and QMessageBox.question(self, "Operation running", "Cancel this workspace's operation and close the tab?") != QMessageBox.StandardButton.Yes: return
+        pane.client.stop(); self.tabs.removeTab(index); self.retired.append(pane)
+        for window in list(self.issue_alerts.values()):
+            if window.pane is pane: window.reject()
+        pane.profile.is_open = False; self.save(); self.menu_ui()
+        # Keep QObject ownership until the backend has stopped; never destroy a live QProcess.
+        def retire(*_):
+            if pane in self.retired: self.retired.remove(pane)
+            pane.deleteLater()
+        pane.hide(); pane.client.process.finished.connect(retire)
+        if pane.client.process.state() == QProcess.ProcessState.NotRunning: retire()
+        if self.tabs.count() == 0: self.tabs.addTab(self.empty, "Getting started")
+
+    def quit_app(self): self.closing = True; self.close()
+
+    def closeEvent(self, event):
+        if not self.closing and self.store.options.get("minimize_to_tray") and self.tray.isSystemTrayAvailable(): self.hide(); event.ignore(); return
+        panes = [self.tabs.widget(index) for index in range(self.tabs.count()) if isinstance(self.tabs.widget(index), WorkspacePane)] + list(self.retired)
+        if any(pane.client.busy for pane in panes) and not self.closing:
+            if QMessageBox.question(self, "Operations running", "Cancel active workspace operations and quit?") != QMessageBox.StandardButton.Yes: event.ignore(); return
+        self.closing = True
+        if self.update_worker and self.update_worker.isRunning():
+            event.ignore(); QTimer.singleShot(100, self.close); return
+        for pane in panes: pane.client.stop()
+        for window in list(self.issue_alerts.values()): window.reject()
+        if any(pane.client.process.state() != QProcess.ProcessState.NotRunning for pane in panes):
+            event.ignore(); QTimer.singleShot(100, self.close); return
+        if not self.store.load_error: self.save()
+        self.tray.hide(); event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName("IndependentTools")
+    app.setDesktopFileName("kubuntu-ugs")
+    app.setWindowIcon(QIcon(str(APP_ICON)))
+    from .automation import InstanceServer
+    uris = [value[5:] if value.lower().startswith("-uri=") else value for value in sys.argv[1:] if value.lower().startswith(("ugs://", "-uri="))]
+    instance = InstanceServer(app)
+    try:
+        if not instance.start_or_handoff(uris): return 0
+    except OSError as error:
+        QMessageBox.warning(None, "UGS instance", str(error)); return 1
+    if "--system-theme" not in sys.argv: apply_theme(app)
+    window = DesktopWindow(auto_open=True); window.show()
+    instance.callback = window.automation.uris
+    if uris:
+        deadline = datetime.now() + timedelta(minutes=2)
+        def open_links():
+            if any(hasattr(window.tabs.widget(index), "client") and window.tabs.widget(index).client.busy for index in range(window.tabs.count())) and datetime.now() < deadline:
+                QTimer.singleShot(100, open_links)
+            else: window.automation.uris(uris)
+        QTimer.singleShot(100, open_links)
+    return app.exec()

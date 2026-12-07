@@ -1,0 +1,58 @@
+# UnrealGameSyncLinux
+
+An independent Qt desktop client for UnrealGameSync on Linux. It uses UnrealGameSync's Perforce, workspace, and build logic through a .NET bridge built from your own Unreal Engine source checkout.
+
+The desktop supports project and stream discovery, changelist history, selected-change sync, build and launch, sync filters, archives, build health, reviews, and scheduled sync. Some features require your team's metadata, build, or storage services.
+
+## Requirements
+
+- Linux x86-64. The desktop has been exercised on KDE.
+- Python 3.10 or later, with `venv` and the system libraries used by Qt.
+- A compatible Unreal Engine source checkout that you can build under your Unreal Engine license. You need the .NET 10 generation of UnrealGameSync, including its shared library, CLI, monitors, and platform dependencies. Different engine branches can have different UGS APIs.
+- A .NET 10 SDK. If your engine checkout provides a compatible SDK, you can pass the path to its `dotnet` executable.
+- Access to your project's Perforce server. Install Perforce's Linux CLI or P4V separately if you use their terminal or desktop integrations.
+
+This repository contains the original client and adapter source. It ships without Unreal Engine source, compiled UnrealGameSync, the official Epic icon, preconfigured projects, or a runnable backend. The bridge was developed against the Unreal Engine 5.8 generation of UGS. Compatibility with every upstream release has not been established.
+
+## Build and install
+
+In the repository directory on a Debian or Ubuntu based desktop:
+
+```bash
+sudo apt install python3 python3-venv libxcb-cursor0 libxkbcommon-x11-0
+python3 build_backend.py --engine /path/to/UnrealEngine/Engine
+bash install.sh
+```
+
+If `dotnet` is missing from your PATH, add `--dotnet /path/to/dotnet` to the build command. Set up your Unreal Engine source checkout and its dependencies using the instructions for that checkout before building. The command above builds only the UGS bridge and its dependencies, and puts its artifacts in the ignored `runtime/` and `work/` directories.
+
+The installer creates a per-user Python environment, copies your locally built runtime, runs its self-test, and adds **UnrealGameSyncLinux** to your application menu. You can also launch it with `~/.local/bin/kubuntu-ugs`. Existing desktop preferences stay in your per-user configuration.
+
+## Open your project
+
+1. Choose **Project → Open project / workspace**. Select a local Unreal project or browse a Perforce workspace.
+2. Provide your own Perforce settings if they are not already configured. Keep passwords and login tickets in Perforce's login flow.
+3. If your team has a metadata API or Horde endpoint, enter its base URL in the workspace settings. Perforce history works independently of these optional services.
+4. Scroll to the bottom of the changelist list and choose **Show more…** to fetch older history. **Options → Sync filters** lets you toggle Global and Workspace categories. Project presets are read from your connected project.
+5. Configure Linux equivalents for optional IDE, editor, SDK, and custom-tool workflows. Review workspace cleanup candidates before selecting anything to delete.
+
+## Develop and test
+
+You can test the frontend without connecting to a server:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
+```
+
+After a local backend build, run `./runtime/UgsBridge --self-test`. To start the frontend from the development checkout, use `UGS_BRIDGE="$PWD/runtime/UgsBridge" python -m kubuntu_ugs`.
+
+## Publishing and contributions
+
+Publish this source tree. Locally built runtimes can contain licensed engine components and deployment settings, so keep `runtime/` and `work/` out of this public repository and its GitHub Releases. Follow [Epic's Unreal Engine license](https://www.unrealengine.com/eula/unreal) and the terms of any other components when distributing a built package.
+
+Keep Perforce tickets, workspace profiles, project paths, server names, and unsanitized logs or screenshots out of issues, pull requests, and commits. Use placeholder values or a disposable local Perforce server in examples.
+
+The original client, bridge adapter source, and neutral icon are available under the [MIT license](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.txt). Unreal and Unreal Engine are trademarks of Epic Games, Inc. This is an independent project with no affiliation with Epic Games.

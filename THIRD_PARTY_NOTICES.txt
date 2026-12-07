@@ -1,0 +1,12 @@
+The MIT license applies to the original Qt frontend, bridge adapters, and
+original project icon included in this repository.
+
+The bridge links UnrealGameSync sources and Epic libraries from the builder's
+separately obtained Unreal Engine checkout. Epic Games' code, tools, adapters
+supplied by Epic, and other engine components keep their original notices and
+license. This repository does not ship them or a compiled backend.
+
+Python, Qt/PySide6, .NET, and the dependencies restored during a local build
+retain their respective licenses. The public source archive does not bundle
+those runtimes. See the upstream notices in your local Unreal Engine checkout
+and in the installed or restored dependencies for additional terms.

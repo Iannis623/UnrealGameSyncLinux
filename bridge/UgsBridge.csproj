@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>UgsBridge</AssemblyName>
+    <StartupObject>KubuntuUgs.BridgeHost</StartupObject>
+    <UEEngineRoot Condition="'$(UEEngineRoot)' == ''">$(UGS_ENGINE_ROOT)</UEEngineRoot>
+    <UgsRoot>$(UEEngineRoot)/Source/Programs/UnrealGameSync</UgsRoot>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSyncCmd/**/*.cs" Exclude="$(UgsRoot)/UnrealGameSyncCmd/obj/**;$(UgsRoot)/UnrealGameSyncCmd/bin/**" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/EventMonitor.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/RESTApi.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/PerforceMonitor.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/IssueMonitor.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/FindFoldersToCleanTask.cs" />
+    <Compile Include="$(UgsRoot)/UnrealGameSync/DeleteFilesTask.cs" />
+    <ProjectReference Include="$(UgsRoot)/UnrealGameSyncShared/UnrealGameSyncShared.csproj" />
+    <PackageReference Include="Serilog" Version="2.10.0" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="4.0.1" />
+    <PackageReference Include="Serilog.Sinks.File" Version="5.0.0" />
+    <PackageReference Include="Serilog.Extensions.Logging" Version="3.1.0" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.2" />
+  </ItemGroup>
+  <Target Name="CheckEngineSource" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(UgsRoot)/UnrealGameSyncShared/UnrealGameSyncShared.csproj')" Text="Set UGS_ENGINE_ROOT or -p:UEEngineRoot to the matching Unreal Engine source directory." />
+  </Target>
+</Project>
