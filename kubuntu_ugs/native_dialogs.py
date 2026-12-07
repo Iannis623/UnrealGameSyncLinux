@@ -153,7 +153,10 @@ class WorkspaceDialog(_Dialog):
 
     def _browse_server(self):
         from .discovery import PerforceBrowser
-        browser = PerforceBrowser(self.server.text(), self.user.text(), launcher=self.launcher, parent=self)
+        selected = Path(self.directory.text()).expanduser()
+        directory = str(selected.parent if selected.is_file() else selected) if self.directory.text() else ""
+        browser = PerforceBrowser(self.server.text(), self.user.text(), current=self.client.text(),
+                                  directory=directory, launcher=self.launcher, parent=self)
         if browser.exec() != QDialog.DialogCode.Accepted or not browser.chosen: return
         chosen = browser.chosen
         self.server.setText(chosen["server"]); self.user.setText(chosen["user"]); self.client.setText(chosen["client"]); self.directory.setText(chosen["root"])

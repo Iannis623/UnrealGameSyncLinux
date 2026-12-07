@@ -1,14 +1,16 @@
 import os
 import json
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from html import escape
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from kubuntu_ugs.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from kubuntu_ugs.desktop_store import DesktopProfile, DesktopStore, schedule_due
 from kubuntu_ugs.native_dialogs import WorkspaceDialog
@@ -129,6 +131,105 @@ class DesktopTests(unittest.TestCase):
             pane.apply_snapshot({"workspace": {}})
             self.assertTrue(pane.message.isHidden())
             self.assertEqual(pane.message.toPlainText(), "")
+
+    def test_workspace_header_links_use_existing_actions_and_configured_groups(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.show()
+            snapshot = {
+                "workspace": {"ClientName": "test-client"}, "stream": "//Example/Main",
+                "projectFile": "/project/A & B.uproject", "projectDirectory": "/project",
+                "state": {"CurrentChangeNumber": 123, "LastBuiltChangeNumber": 122},
+                "changes": [{"number": 123, "description": "Current version"}],
+                "headerActions": {
+                    "sdkInfo": True, "buildHealth": True, "hordeUrl": "https://example.com/horde",
+                    "badges": [{"name": "CI", "result": "Success", "url": "https://example.com/ci"}],
+                    "steps": [{"id": "step-id", "label": "Tools|Maps|Validate"}],
+                },
+            }
+            def activate(label):
+                match = re.search(r'href="(\d+)">' + re.escape(escape(label)) + r"</a>", pane.overview.text())
+                self.assertIsNotNone(match, label)
+                pane.overview.linkActivated.emit(match.group(1))
+
+            with patch.object(pane, "update") as update, patch.object(pane, "show_header_step_menu") as steps:
+                pane.apply_snapshot(snapshot)
+                for label in ("/project/A & B.uproject", "Settings…", "Connect to Horde…", "//Example/Main", "Sync To…", "Unreal Editor", "Editor Arguments…", "SDK Info", "Perforce", "Open IDE", "File Manager", "Build Health", "CI (Success)", "More…"):
+                    self.assertIn(f'>{escape(label)}</a>', pane.overview.text())
+                self.assertIn('>CL Actions ▾</a>', pane.overview.text())
+                activate("Current CL 123")
+                self.assertEqual(pane.selected_change(), 123)
+                activate("Sync Now")
+                update.assert_called_once_with("sync", latest=True)
+                activate("Tools ▾")
+                steps.assert_called_once_with([(["Maps", "Validate"], "step-id")])
+
+            build_steps = [
+                {"UniqueId": "step-id", "Requires": ["dependency"], "LocalCompileRequires": ["compile"]},
+                {"UniqueId": "dependency", "Requires": ["transitive"]},
+            ]
+            with patch.object(pane, "update") as update:
+                pane.apply_snapshot({**snapshot, "buildSteps": build_steps})
+                pane.run_build_step("step-id")
+                self.assertEqual(update.call_args.kwargs["steps"], ["compile", "dependency", "step-id", "transitive"])
+
+            with patch.object(pane, "call") as call:
+                pane.apply_snapshot({**snapshot, "changes": []})
+                activate("Current CL 123")
+                self.assertEqual(call.call_args.args[0], "headerChange")
+                self.assertEqual(call.call_args.kwargs, {"change": 123})
+                with patch("kubuntu_ugs.desktop.QInputDialog.getInt", return_value=(321, True)):
+                    pane.sync_entered_change()
+                self.assertEqual(call.call_args.args[0], "update")
+                self.assertEqual(call.call_args.kwargs["change"], 321)
+
+            with patch.object(pane.client, "cancel") as cancel:
+                pane.client.pending["test"] = (None, None)
+                try:
+                    pane.update_controls()
+                    pane.backend_event("progress", {"change": 321, "fraction": 0.3})
+                    self.assertIn("Syncing CL 321", pane.overview.text())
+                    self.assertNotIn("Sync Now", pane.overview.text())
+                    activate("Hide Log")
+                    self.assertTrue(pane.log.isHidden())
+                    activate("Show Log")
+                    self.assertFalse(pane.log.isHidden())
+                    activate("Cancel")
+                    cancel.assert_called_once()
+                finally:
+                    pane.client.pending.clear()
+                    pane.update_controls()
+
+    def test_stream_picker_routes_the_choice_and_reviews_opened_files_before_switch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            pane.apply_snapshot({"workspace": {}, "stream": "//Example/Main"})
+            browser = Mock(chosen={"name": "//Example/Dev"})
+            browser.exec.return_value = QDialog.DialogCode.Accepted
+            files = ["//Example/Main/Game/Example.txt"]
+            with patch.object(pane, "perforce_picker", return_value=browser) as picker, \
+                    patch.object(pane, "call") as call, \
+                    patch.object(pane, "reopen_workspace") as reopen, \
+                    patch.object(pane, "confirm_opened_files", side_effect=[False, True]) as review, \
+                    patch("kubuntu_ugs.desktop.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                pane.show_header_streams()
+                picker.assert_called_once_with("streams", "//Example/Main")
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[0], "switchStream")
+                self.assertEqual(call.call_args.kwargs, {"stream": "//Example/Dev"})
+                on_result = call.call_args.args[1]
+                on_result({"switched": False, "openedFiles": files})
+                review.assert_called_once_with("//Example/Dev", files)
+                call.assert_called_once()
+                reopen.assert_not_called()
+                on_result({"switched": False, "openedFiles": files})
+                self.assertEqual(call.call_args.kwargs, {"stream": "//Example/Dev", "reviewedFiles": files})
+                on_result({"switched": True})
+                reopen.assert_called_once_with(on_error=pane.stream_reopen_failed)
 
     def test_history_footer_loads_one_page_and_preserves_the_changelist_position(self):
         with tempfile.TemporaryDirectory() as folder:

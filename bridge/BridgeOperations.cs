@@ -257,7 +257,8 @@ internal sealed partial class BridgeSession
             updateContext.Options &= ~(WorkspaceUpdateOptions.OpenSolutionAfterSync | WorkspaceUpdateOptions.RunAfterSync);
             WorkspaceUpdate update = new(updateContext);
             using CancellationTokenSource progressStop = new();
-            Task progress = ReportProgressAsync(update, progressStop.Token);
+            bool syncing = (updateContext.Options & (WorkspaceUpdateOptions.Sync | WorkspaceUpdateOptions.SyncSingleChange)) != 0;
+            Task progress = ReportProgressAsync(update, syncing ? updateContext.ChangeNumber : 0, progressStop.Token);
             WorkspaceUpdateResult result;
             string message;
             try { (result, message) = await update.ExecuteAsync(c.PerforceClient!.Settings, c.ProjectInfo!, c.WorkspaceState!, Log, cancellation); }
@@ -279,14 +280,14 @@ internal sealed partial class BridgeSession
         finally { workspaceLease?.Dispose(); workspaceLease = null; }
     }
 
-    static async Task ReportProgressAsync(WorkspaceUpdate update, CancellationToken cancellation)
+    static async Task ReportProgressAsync(WorkspaceUpdate update, int change, CancellationToken cancellation)
     {
         try
         {
             while (!cancellation.IsCancellationRequested)
             {
                 Tuple<string, float> progress = update.CurrentProgress;
-                BridgeHost.Emit("progress", new { text = progress.Item1, fraction = Single.IsFinite(progress.Item2) ? Math.Clamp(progress.Item2, 0.0f, 1.0f) : 0.0f });
+                BridgeHost.Emit("progress", new { change, text = progress.Item1, fraction = Single.IsFinite(progress.Item2) ? Math.Clamp(progress.Item2, 0.0f, 1.0f) : 0.0f });
                 await Task.Delay(200, cancellation);
             }
         }

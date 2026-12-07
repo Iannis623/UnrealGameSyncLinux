@@ -14,6 +14,11 @@ internal sealed partial class BridgeSession
         ToolInfo tool = tools.GetTools().FirstOrDefault(tool => tool.Name == Text(request, "name")) ?? throw new InvalidOperationException("Unknown configured tool.");
         ToolLink link = tool.Settings.StatusPanelLinks.FirstOrDefault(link => link.Label == Text(request, "label")) ?? throw new InvalidOperationException("Unknown tool link.");
         DirectoryReference directory = tools.GetToolPath(tool.Name) ?? throw new InvalidOperationException("Install the tool first.");
+        return BuildToolLinkPlan(link, directory);
+    }
+
+    object BuildToolLinkPlan(ToolLink link, DirectoryReference directory)
+    {
         ConfigUtils.TryReadEditorReceipt(Context.ProjectInfo, ConfigUtils.GetEditorReceiptFile(Context.ProjectInfo, perforce!.LatestProjectConfigFile, EffectiveBuildConfig()), out TargetReceipt? receipt);
         Dictionary<string, string> variables = ConfigUtils.GetWorkspaceVariables(Context.ProjectInfo, Context.WorkspaceState.Current.CurrentChangeNumber, Context.WorkspaceState.Current.CurrentCodeChangeNumber, receipt, perforce.LatestProjectConfigFile, Context.PerforceClient.Settings);
         variables["ToolDir"] = directory.FullName;

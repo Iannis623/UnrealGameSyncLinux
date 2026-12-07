@@ -13,7 +13,7 @@ import shlex
 import sys
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl
-from PySide6.QtGui import QAction, QColor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
+from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
@@ -116,6 +116,9 @@ class WorkspacePane(QWidget):
         self.owner, self.profile = owner, profile
         self.snapshot: dict = {}
         self.branch_message = ""
+        self.header_actions = {}
+        self.update_change: int | None = None
+        self.header_log_height = 0
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
@@ -139,8 +142,10 @@ class WorkspacePane(QWidget):
         self.header = ProjectHeader()
         header_layout = QVBoxLayout(self.header)
         self.overview = QLabel("Project not connected")
-        self.overview.setTextFormat(Qt.TextFormat.PlainText)
+        self.overview.setTextFormat(Qt.TextFormat.RichText)
         self.overview.setWordWrap(True)
+        self.overview.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.overview.linkActivated.connect(self.activate_header_link)
         summary_row = QHBoxLayout(); self.logo = QLabel(); self.logo.setMaximumSize(150, 80); self.logo.hide(); summary_row.addWidget(self.logo); summary_row.addWidget(self.overview, 1); header_layout.addLayout(summary_row)
         self.message = QTextBrowser()
         self.message.setAccessibleName("Branch message")
@@ -163,7 +168,7 @@ class WorkspacePane(QWidget):
         self.latest = QComboBox(); self.latest.addItem("Latest Change", "LatestChange"); toolbar.addWidget(self.latest)
         self.sync = QPushButton("Sync now"); self.sync.setObjectName("primary"); self.sync.clicked.connect(lambda: self.update("sync", latest=True)); toolbar.addWidget(self.sync)
         self.run = QPushButton("Unreal Editor"); self.run.clicked.connect(self.launch_editor); toolbar.addWidget(self.run)
-        self.options_button = QPushButton("Options ▾"); self.options_button.clicked.connect(self.show_options); toolbar.addWidget(self.options_button)
+        self.options_button = QPushButton("Options ▾"); self.options_button.clicked.connect(lambda: self.show_options()); toolbar.addWidget(self.options_button)
         layout.addLayout(toolbar)
         filter_bar = QHBoxLayout()
         self.search = QLineEdit(); self.search.setPlaceholderText("Search changes…"); self.search.textChanged.connect(self.render_rows); filter_bar.addWidget(self.search, 2)
@@ -269,7 +274,7 @@ class WorkspacePane(QWidget):
     def set_author(self): self.preference("author", self.author.text()); self.render_rows()
     def set_badge(self): self.preference("badge_filter", self.badge.text()); self.render_rows()
 
-    def connect_backend(self):
+    def connect_backend(self, *, on_error=None, on_open=None):
         if self.client.busy: return
         profile = self.profile
         env = QProcessEnvironment.systemEnvironment()
@@ -288,7 +293,13 @@ class WorkspacePane(QWidget):
         self.count = self.history_limit = INITIAL_HISTORY_LIMIT
         self.ready = False; self.needs_reopen = False; self.rows = []; self.render_rows()
         extra = {"globalDirectory": self.owner.store.options["global_directory"]} if self.owner.store.options.get("global_directory") else {}
-        self.call("open", self.apply_snapshot, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
+
+        def opened(snapshot):
+            self.apply_snapshot(snapshot)
+            if on_open:
+                on_open()
+
+        self.call("open", opened, on_error=on_error, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
 
     def call(self, operation: str, callback=None, *, on_error=None, **payload):
         error_handler = on_error or self.failed
@@ -314,6 +325,9 @@ class WorkspacePane(QWidget):
         elif kind == "progress":
             self.progress.setValue(max(0, min(1000, int((value.get("fraction") or 0) * 1000))))
             self.progress.setFormat(value.get("text") or "%p%")
+            if self.update_change != value.get("change", 0):
+                self.update_change = value.get("change", 0)
+                self.render_header_links()
         elif kind in ("reopenRequired", "loginExpired"):
             self.finish_history_request()
             self.needs_reopen = True; self.failed(value); self.update_controls()
@@ -322,9 +336,6 @@ class WorkspacePane(QWidget):
     def apply_snapshot(self, value):
         if not isinstance(value, dict) or "workspace" not in value: return
         self.snapshot = value; self.ready = True
-        state = value.get("state") or {}; workspace = value.get("workspace") or {}
-        current = state.get("CurrentChangeNumber", -1)
-        self.overview.setText(f"{value.get('stream') or workspace.get('BranchPath') or 'Branch'}  ·  {value.get('projectFile', '')}\n{workspace.get('ClientName', '')}  ·  Current CL {current if current > 0 else 'not synced'}  ·  Last build {state.get('LastBuiltChangeNumber', 0)}  ·  Last result {state.get('LastSyncResult', 'Unknown')}")
         self.header.set_tints(value.get("statusPanelColor") or "", value.get("statusPanelDarkColor") or "")
         logo_file = Path(value.get("projectDirectory", "")) / "Build/UnrealGameSync.png"
         if logo_file.is_file():
@@ -351,6 +362,283 @@ class WorkspacePane(QWidget):
         self.owner.update_issue_alerts(self, value.get("issueAlerts") or [])
         self.set_status(f"Perforce: {value.get('perforceStatus', '')}  |  Metadata: {value.get('metadataStatus', '')}")
         self.owner.update_tab_label(self); self.update_controls()
+
+    def activate_header_link(self, key: str):
+        action = self.header_actions.get(key)
+        if action:
+            action()
+
+    def render_header_links(self):
+        self.header_actions.clear()
+        if not self.snapshot:
+            self.overview.setText("Project not connected")
+            return
+
+        state = self.snapshot.get("state") or {}
+        workspace = self.snapshot.get("workspace") or {}
+        options = self.snapshot.get("headerActions") or {}
+        busy = self.client.busy
+        ready = self.ready and not self.needs_reopen
+        idle = ready and not busy
+        foreground = "#8dddf4" if self.palette().color(QPalette.ColorRole.Window).lightnessF() < 0.5 else "#164c77"
+
+        def link(label, action=None):
+            label = html.escape(str(label))
+            if action is None:
+                return label
+            key = str(len(self.header_actions))
+            self.header_actions[key] = action
+            return f'<a style="color:{foreground}" href="{key}">{label}</a>'
+
+        def change_link(label, number):
+            return link(label, lambda: self.show_header_change(number)) if number > 0 else link(label)
+
+        separator = " &nbsp;·&nbsp; "
+        project = self.snapshot.get("projectFile") or self.profile.name
+        project_links = [link(project, self.show_header_projects if idle else None)]
+        if idle:
+            project_links.append(link("Settings…", lambda: self.owner.edit_profile(self)))
+        if horde := options.get("hordeUrl"):
+            if options.get("hordeConnected"):
+                project_links.append(link("Connected to Horde", lambda: QDesktopServices.openUrl(QUrl(horde))))
+            elif idle:
+                project_links.append(link("Connect to Horde…", lambda: self.call("login", lambda _: self.call("snapshot", self.apply_snapshot))))
+
+        current = state.get("CurrentChangeNumber", -1)
+        stream = self.snapshot.get("stream")
+        summary = [link(stream or workspace.get("BranchPath") or "Branch", self.show_header_streams if idle else None)]
+        if self.update_change is not None and busy:
+            number = self.update_change
+            summary.append(change_link(f"Syncing CL {number}", number) if number > 0 else "Working…")
+        else:
+            summary.append(change_link(f"Current CL {current}", current) if current > 0 else "Not synced")
+            if idle and current > 0:
+                summary.append(link("CL Actions ▾", lambda: self.show_header_change_menu(current)))
+        if client := workspace.get("ClientName"):
+            summary.append(link(client))
+        if busy:
+            summary.extend((link("Show Log" if self.log.isHidden() else "Hide Log", self.toggle_header_log), link("Cancel", self.client.cancel)))
+        elif idle and state.get("BisectChanges"):
+            passing, failing, candidates = self.bisect_range()
+            summary.extend(change_link(f"{label} CL {number}", number) for label, number in (("Pass", passing), ("Fail", failing)) if number is not None)
+            if candidates:
+                summary.append(link("Sync Next", self.sync_bisect))
+            summary.append(link("Cancel Bisect", lambda: self.call("bisect", self.apply_snapshot, state="Clear", changes=[])))
+        elif idle:
+            summary.extend((link("Sync Now", lambda: self.update("sync", latest=True)), link("Sync To…", self.show_header_sync_menu)))
+
+        programs = []
+        if idle and current > 0:
+            programs.extend((link("Unreal Editor", self.launch_editor), link("Editor Arguments…", self.edit_editor_arguments)))
+        if idle and options.get("sdkInfo"):
+            programs.append(link("SDK Info", self.sdk_dialog))
+        programs.append(link("Perforce", self.open_p4v))
+        if not options.get("editorArchive"):
+            programs.append(link("Open IDE", self.open_ide))
+        if idle:
+            programs.extend(link(tool["label"], lambda tool=tool: self.launch_tool_link(tool["name"], tool["label"])) for tool in options.get("tools") or [])
+            groups = {}
+            for step in options.get("steps") or []:
+                parts = self.header_step_path(step)
+                if len(parts) == 1:
+                    programs.append(link(parts[0], lambda step=step: self.run_build_step(step["id"])))
+                elif len(parts) > 1 and parts[0].rstrip(". …").casefold() != "more":
+                    groups.setdefault(parts[0], []).append((parts[1:], step["id"]))
+            for group, items in groups.items():
+                programs.append(link(f"{group} ▾", lambda items=items: self.show_header_step_menu(items)))
+        elif busy:
+            for tool in options.get("tools") or []:
+                if tool.get("safeWhenBusy") and (plan := tool.get("plan")):
+                    programs.append(link(tool["label"], lambda plan=plan: self.launch_tool_plan(plan)))
+        if self.snapshot.get("projectDirectory"):
+            programs.append(link("File Manager", self.open_project_folder))
+        if idle and options.get("buildHealth"):
+            programs.append(link("Build Health", self.build_issues))
+        for badge in options.get("badges") or []:
+            url = QUrl(badge.get("url") or "")
+            label = f"{badge['name']} ({badge['result']})"
+            programs.append(link(label, lambda url=url: QDesktopServices.openUrl(url)) if url.isValid() and url.scheme() in ("http", "https") else link(label))
+        if idle:
+            programs.append(link("More…", lambda: self.show_options(self.overview)))
+
+        lines = [project_links, summary, programs]
+        last_build = state.get("LastBuiltChangeNumber", 0)
+        last_result = state.get("LastSyncResult", "Unknown")
+        history = [change_link(f"Last build CL {last_build}", last_build)] if last_build > 0 else []
+        if last_result not in ("Unknown", "Success") and state.get("LastSyncChangeNumber", -1) > 0:
+            history.extend((link(f"Last sync: {last_result}", self.show_last_sync), link("Show Log", lambda: self.toggle_header_log(True))))
+        elif last_result != "Unknown":
+            history.append(link(f"Last result {last_result}"))
+        if history:
+            lines.append(history)
+        if idle and state.get("StreamSwitched"):
+            lines.append(["Workspace needs review after switching streams", link("Clean Workspace…", self.clean_workspace), link("Ignore", lambda: self.call("dismissStreamWarning", self.apply_snapshot))])
+        markup = "<br>".join(separator.join(line) for line in lines if line)
+        if self.overview.text() != markup:
+            self.overview.setText(markup)
+
+    def header_menu_position(self):
+        cursor = QCursor.pos()
+        if self.overview.rect().contains(self.overview.mapFromGlobal(cursor)):
+            return cursor
+        return self.overview.mapToGlobal(self.overview.rect().bottomLeft())
+
+    def show_header_projects(self):
+        menu = QMenu(self)
+        for profile in self.owner.store.profiles:
+            if profile.recent:
+                action = menu.addAction(profile.name.replace("&", "&&"))
+                action.triggered.connect(lambda checked=False, profile=profile: self.owner.open_profile(profile))
+        if not menu.isEmpty():
+            menu.addSeparator()
+        menu.addAction("Open project / workspace…", self.owner.add_project)
+        menu.exec(self.header_menu_position())
+
+    def show_header_streams(self):
+        streams = (self.snapshot.get("headerActions") or {}).get("streams") or []
+        if not streams:
+            self.browse_streams()
+            return
+        menu = QMenu(self)
+        for stream in streams:
+            action = menu.addAction(stream.replace("&", "&&"))
+            action.setEnabled(stream != self.snapshot.get("stream"))
+            action.triggered.connect(lambda checked=False, stream=stream: self.switch_stream(stream))
+        menu.addAction("Browse All Streams…", self.browse_streams)
+        menu.addAction("Switch Project…", self.browse_workspace_projects)
+        menu.exec(self.header_menu_position())
+
+    def show_header_change(self, number):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 1)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == number:
+                self.table.selectRow(row)
+                self.table.scrollToItem(item)
+                return
+        if cached := next((row for row in self.rows if row["number"] == number), None):
+            self.display_header_change(cached)
+        elif not self.client.busy and self.ready and not self.needs_reopen:
+            self.call("headerChange", self.display_header_change, change=number)
+        else:
+            self.set_status(f"CL {number} is outside the visible history. Details are available after reconnecting or finishing the current operation.")
+
+    def display_header_change(self, row):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Changelist {row['number']}")
+        dialog.resize(640, 320)
+        layout = QVBoxLayout(dialog)
+        author = QLabel(row.get("user") or "")
+        author.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(author)
+        description = QPlainTextEdit(row.get("description") or "")
+        description.setReadOnly(True)
+        layout.addWidget(description)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def show_header_change_menu(self, number):
+        menu = QMenu(self)
+        menu.addAction("View Changelist", lambda: self.show_header_change(number))
+        menu.addAction("Open in P4V", lambda: self.open_p4v(change_number=number))
+        menu.addAction("Copy Changelist Number", lambda: QApplication.clipboard().setText(str(number)))
+        menu.addSeparator()
+        menu.addAction("Sync to This Change", lambda: self.update("sync", change=number))
+        menu.addAction("Sync Content Only", lambda: self.update("content", change=number))
+        menu.addAction("Sync Just This Change", lambda: self.update("single", change=number))
+        menu.exec(self.header_menu_position())
+
+    def show_header_sync_menu(self):
+        menu = QMenu(self)
+        for index in range(self.latest.count()):
+            action = menu.addAction(self.latest.itemText(index))
+            action.setCheckable(True)
+            action.setChecked(index == self.latest.currentIndex())
+            action.triggered.connect(lambda checked=False, index=index: self.latest.setCurrentIndex(index))
+        if self.latest.count():
+            menu.addSeparator()
+        menu.addAction("Enter Changelist…", self.sync_entered_change)
+        menu.exec(self.header_menu_position())
+
+    def sync_entered_change(self):
+        current = (self.snapshot.get("state") or {}).get("CurrentChangeNumber", 1)
+        number, accepted = QInputDialog.getInt(self, "Sync to Changelist", "Changelist number", max(1, current), 1, 2**31 - 1)
+        if accepted:
+            self.update("sync", change=number)
+
+    def open_project_folder(self):
+        if folder := self.snapshot.get("projectDirectory"):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def launch_tool_plan(self, plan):
+        self.linux_action(plan["name"], plan["program"], plan["arguments"], directory=plan["directory"])
+
+    def launch_tool_link(self, name, label):
+        self.call("toolLink", self.launch_tool_plan, name=name, label=label)
+
+    def run_build_step(self, identifier):
+        configured = {step["UniqueId"]: step for step in self.snapshot.get("buildSteps") or []}
+        using_archive = (self.snapshot.get("headerActions") or {}).get("editorArchive")
+        pending = [identifier]
+        selected = set()
+        while pending:
+            step_id = pending.pop()
+            if step_id in selected:
+                continue
+            selected.add(step_id)
+            step = configured.get(step_id, {})
+            pending.extend(step.get("Requires") or [])
+            if not using_archive:
+                pending.extend(step.get("LocalCompileRequires") or [])
+        self.update("build", steps=sorted(selected), runAfter=False, openIdeAfter=False)
+
+    @staticmethod
+    def header_step_path(step):
+        path = []
+        for part in step["label"].split("|"):
+            if part := part.strip():
+                path.append(part)
+        return path
+
+    def add_header_step_actions(self, menu, items):
+        submenus = {(): menu}
+        for parts, identifier in items:
+            for length in range(1, len(parts)):
+                path = tuple(parts[:length])
+                if path not in submenus:
+                    submenus[path] = submenus[path[:-1]].addMenu(path[-1].replace("&", "&&"))
+            action = submenus[tuple(parts[:-1])].addAction(parts[-1].replace("&", "&&"))
+            action.triggered.connect(lambda checked=False, identifier=identifier: self.run_build_step(identifier))
+
+    def show_header_step_menu(self, items):
+        menu = QMenu(self)
+        self.add_header_step_actions(menu, items)
+        menu.exec(self.header_menu_position())
+
+    def toggle_header_log(self, visible=None):
+        visible = self.log.isHidden() if visible is None else visible
+        if visible == self.log.isHidden():
+            sizes = self.content_splitter.sizes()
+            if not visible:
+                self.header_log_height = sizes[2]
+            self.log.setVisible(visible)
+            height = self.header_log_height if visible else self.log.parentWidget().minimumSizeHint().height()
+            sizes[0] += sizes[2] - height
+            sizes[2] = height
+            self.content_splitter.setSizes(sizes)
+        self.render_header_links()
+        if visible:
+            self.log.setFocus()
+
+    def show_last_sync(self):
+        state = self.snapshot.get("state") or {}
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Last Sync Result")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"CL {state.get('LastSyncChangeNumber')}: {state.get('LastSyncResult')}")
+        dialog.setDetailedText(state.get("LastSyncResultMessage") or self.log.toPlainText())
+        dialog.exec()
 
     def selected_changes(self):
         return [int(self.table.item(index.row(), 1).data(Qt.ItemDataRole.UserRole)) for index in self.table.selectionModel().selectedRows() if self.table.item(index.row(), 1)]
@@ -486,10 +774,13 @@ class WorkspacePane(QWidget):
 
     def update_controls(self, *_):
         idle = not self.client.busy; enabled = self.ready and not self.needs_reopen and idle
+        if idle:
+            self.update_change = None
         self.reopen.setEnabled(idle)
         for widget in (self.sync, self.refresh, self.run, self.options_button, self.build_after, self.run_after, self.ide_after, self.binary): widget.setEnabled(enabled)
         self.cancel.setEnabled(not idle)
         self.update_history_button()
+        self.render_header_links()
 
     def load_more(self):
         if not self.ready or self.needs_reopen or self.client.busy or self.history_timer.isActive():
@@ -502,10 +793,11 @@ class WorkspacePane(QWidget):
         self.update_history_button()
         self.call("refresh", on_error=self.history_request_failed, count=self.count)
 
-    def update(self, mode, latest=False, scheduled=False, **extra):
+    def update(self, mode, latest=False, scheduled=False, *, change=None, **extra):
         if not self.ready or self.needs_reopen or self.client.busy: return
-        number = self.selected_change() or (self.snapshot.get("state") or {}).get("CurrentChangeNumber", -1)
-        if not latest and mode in ("sync", "single", "content") and self.selected_change() <= 0:
+        selected = self.selected_change() if change is None else change
+        number = selected or (self.snapshot.get("state") or {}).get("CurrentChangeNumber", -1)
+        if not latest and mode in ("sync", "single", "content") and selected <= 0:
             self.failed({"message": "Select one changelist."}); return
         payload = {"mode": mode, "change": number, "configuration": self.profile.configuration, "build": self.profile.build_after and mode in ("sync", "single"), "runAfter": self.profile.run_after, "openIdeAfter": self.profile.ide_after, "generateProjectFiles": self.profile.generate_project_files and mode == "sync", "binaries": self.profile.binaries, "archiveChannels": self.profile.archive_channels, "scheduled": scheduled, **extra}
         if latest:
@@ -516,6 +808,7 @@ class WorkspacePane(QWidget):
         self.call("update", self.update_result, **payload)
 
     def update_result(self, value):
+        self.update_change = None
         result = value.get("result")
         self.set_status(value.get("message") or str(result))
         if result in ("FilesToDelete", "FilesToClobber"):
@@ -549,13 +842,14 @@ class WorkspacePane(QWidget):
             launch_detached(expanded_command(template, self.snapshot, self.selected_change()), self.snapshot.get("rootDirectory", ""))
         except (ValueError, KeyError, OSError) as error: self.failed({"message": str(error)})
 
-    def open_p4v(self, change=False):
+    def open_p4v(self, change=False, *, change_number=0):
         workspace = self.snapshot.get("workspace") or {}
         try:
             argv = tokens(self.owner.store.options.get("p4v", "p4v"))
             for flag, key in (("-p", "ServerAndPort"), ("-u", "UserName"), ("-c", "ClientName")):
                 if workspace.get(key): argv += [flag, workspace[key]]
-            if change and self.selected_change(): argv += ["-cmd", f"change {self.selected_change()}"]
+            if number := change_number or (self.selected_change() if change else 0):
+                argv += ["-cmd", f"change {number}"]
             launch_detached(argv, self.snapshot.get("rootDirectory", ""))
         except (ValueError, OSError) as error: self.failed({"message": str(error)})
 
@@ -570,7 +864,7 @@ class WorkspacePane(QWidget):
             launch_detached(argv + ["--workdir", folder, "--hold", "-e", *p4, operation], folder)
         except (ValueError, OSError) as error: self.failed({"message": str(error)})
 
-    def show_options(self):
+    def show_options(self, anchor=None):
         menu = QMenu(self)
         def action(label, callback, checked=None):
             item = menu.addAction(label)
@@ -581,7 +875,15 @@ class WorkspacePane(QWidget):
         steps = menu.addMenu("Run a build step")
         for step in self.snapshot.get("buildSteps") or []:
             item = steps.addAction(step.get("Description") or str(step.get("UniqueId")))
-            item.triggered.connect(lambda checked=False, identifier=step["UniqueId"]: self.update("build", steps=[identifier], runAfter=False, openIdeAfter=False))
+            item.triggered.connect(lambda checked=False, identifier=step["UniqueId"]: self.run_build_step(identifier))
+        overflow_steps = []
+        for step in (self.snapshot.get("headerActions") or {}).get("steps") or []:
+            parts = self.header_step_path(step)
+            if len(parts) > 1 and parts[0].rstrip(". …").casefold() == "more":
+                overflow_steps.append((parts[1:], step["id"]))
+        if overflow_steps:
+            self.add_header_step_actions(menu, overflow_steps)
+            menu.addSeparator()
         action("Editor command line arguments…", self.edit_editor_arguments)
         action("Precompiled archive channels…", self.edit_archives)
         action("Disable archives for this project", lambda checked: self.call("configure", self.apply_snapshot, archivesDeactivated=checked), bool((self.snapshot.get("project") or {}).get("ArchivesDeactivated")))
@@ -607,17 +909,19 @@ class WorkspacePane(QWidget):
         action("Use server times", lambda checked: (self.preference("time_zone", "server" if checked else "local"), self.render_rows()), self.profile.time_zone == "server")
         menu.addSeparator()
         action("Build", lambda: self.update("build")); action("Rebuild", lambda: self.update("rebuild")); action("Generate project files", lambda: self.update("projectFiles")); action("Clean workspace…", self.clean_workspace)
-        action("Switch project / stream…", self.switch_project)
+        action("Switch Stream…", self.browse_streams)
+        action("Switch Project…", self.browse_workspace_projects)
+        action("Enter stream or project manually…", self.switch_project_manually)
         action("SDK information…", self.sdk_dialog)
         action("Tools…", self.tools_dialog)
         action("Build issues / health…", self.build_issues)
         action("Build issue notification settings…", self.issue_notification_settings)
-        action("Open in IDE", self.open_ide); action("Open in P4V", self.open_p4v); action("Open project folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.snapshot.get("projectDirectory", ""))))
+        action("Open in IDE", self.open_ide); action("Open in P4V", self.open_p4v); action("Open project folder", self.open_project_folder)
         action("Perforce login…", self.perforce_login); action("Perforce SSO / terminal login…", lambda: self.terminal("login")); action("Perforce trust…", lambda: self.terminal("trust"))
         action("Sign in to Horde…", lambda: self.call("login"))
         action("Diagnostics…", lambda: self.call("diagnostics", lambda value: JSONDialog("UGS diagnostics", value, self).exec()))
         action("Save visible log…", self.save_log)
-        menu.exec(self.options_button.mapToGlobal(self.options_button.rect().bottomLeft()))
+        menu.exec(self.header_menu_position() if anchor is self.overview else self.options_button.mapToGlobal(self.options_button.rect().bottomLeft()))
 
     def set_configuration(self, value):
         def saved(snapshot): self.preference("configuration", value); self.apply_snapshot(snapshot)
@@ -740,11 +1044,12 @@ class WorkspacePane(QWidget):
                     if not tool.get("path"): continue
                     for link in (tool.get("settings") or {}).get("StatusPanelLinks") or []:
                         item = menu.addAction(tool["Name"] + " · " + link["Label"])
-                        item.triggered.connect(lambda checked=False, name=tool["Name"], label=link["Label"]: self.call("toolLink", lambda plan: self.linux_action(plan["name"], plan["program"], plan["arguments"], directory=plan["directory"]), name=name, label=label))
+                        item.triggered.connect(lambda checked=False, name=tool["Name"], label=link["Label"]: self.launch_tool_link(name, label))
                 if menu.isEmpty(): QMessageBox.information(dialog, "Tool links", "No installed tools publish a status-panel launch link.")
                 else: menu.exec(links.mapToGlobal(links.rect().bottomLeft()))
             links.clicked.connect(show_links); dialog.layout().insertWidget(1, links)
-            if dialog.exec() == QDialog.DialogCode.Accepted: self.call("tools", enabled=dialog.selected_ids(), update=True)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.call("tools", lambda _: self.call("snapshot", self.apply_snapshot), enabled=dialog.selected_ids(), update=True)
         self.call("tools", choose)
 
     def build_issues(self, issue=0):
@@ -762,15 +1067,83 @@ class WorkspacePane(QWidget):
             if dialog.exec() == QDialog.DialogCode.Accepted: self.call("cleanExecute", token=value["token"], ids=dialog.selected_ids())
         self.call("cleanScan", choose)
 
-    def switch_project(self):
+    def perforce_picker(self, mode, current="", *, entire_workspace=False):
+        from .discovery import PerforceBrowser
+        workspace = self.snapshot.get("workspace") or {}
+        return PerforceBrowser(
+            workspace.get("ServerAndPort") or self.profile.server,
+            workspace.get("UserName") or self.profile.user,
+            mode=mode, current=current, client=workspace.get("ClientName") or self.profile.client,
+            branch="" if entire_workspace else workspace.get("BranchPath") or "",
+            directory=self.snapshot.get("rootDirectory") or "",
+            fixed_connection=True, launcher=self.owner.store.options.get("bridge", ""), parent=self,
+        )
+
+    def browse_streams(self):
+        browser = self.perforce_picker("streams", self.snapshot.get("stream") or "")
+        if browser.exec() == QDialog.DialogCode.Accepted and browser.chosen:
+            self.switch_stream(browser.chosen["name"])
+
+    def browse_workspace_projects(self, *, entire_workspace=False):
+        workspace = self.snapshot.get("workspace") or {}
+        current = workspace.get("ClientProjectPath") or self.profile.client_project
+        browser = self.perforce_picker("projects", current, entire_workspace=entire_workspace)
+        if browser.exec() != QDialog.DialogCode.Accepted or not browser.chosen:
+            return
+        project = browser.chosen["name"]
+        if project != current or not self.ready:
+            self.reopen_workspace(project)
+
+    def reopen_workspace(self, project="", *, on_error=None):
+        previous = self.profile.directory, self.profile.client_project
+        self.profile.directory = self.snapshot.get("rootDirectory") or self.profile.directory
+        self.profile.client_project = project
+        if project:
+            def project_open_failed(error):
+                self.profile.directory, self.profile.client_project = previous
+                (on_error or self.failed)(error)
+
+            self.connect_backend(on_error=project_open_failed, on_open=self.owner.save)
+        else:
+            self.owner.save()
+            self.connect_backend(on_error=on_error)
+
+    def stream_reopen_failed(self, error):
+        self.failed(error)
+        if QMessageBox.question(self, "Project After Stream Switch", "The previous project could not reopen. Browse projects in the updated workspace?") == QMessageBox.StandardButton.Yes:
+            self.browse_workspace_projects(entire_workspace=True)
+
+    def switch_project_manually(self):
         value, accepted = QInputDialog.getText(self, "Switch project or stream", "Project name/path or //depot/stream:")
-        if accepted and value.strip():
-            if QMessageBox.question(self, "Switch workspace", "Switch this workspace's project or stream? Opened files will be checked by UGS.") == QMessageBox.StandardButton.Yes:
-                def switched(_):
-                    self.profile.directory = self.snapshot.get("rootDirectory") or self.profile.directory
-                    self.profile.client_project = ""
-                    self.owner.save(); self.connect_backend()
-                self.call("cli", switched, arguments=["switch", value.strip()])
+        if not accepted or not (value := value.strip()):
+            return
+        if value.startswith("//"):
+            self.switch_stream(value)
+        elif QMessageBox.question(self, "Switch Project", f"Open {value} in this workspace?") == QMessageBox.StandardButton.Yes:
+            self.call("cli", lambda _: self.reopen_workspace(), arguments=["switch", value])
+
+    def switch_stream(self, stream):
+        if self.client.busy or not self.ready or self.needs_reopen or stream == self.snapshot.get("stream"):
+            return
+        if QMessageBox.question(self, "Switch Stream", f"Switch this workspace to {stream}?") != QMessageBox.StandardButton.Yes:
+            return
+
+        def result(value):
+            if value.get("switched"):
+                self.reopen_workspace(on_error=self.stream_reopen_failed)
+                return
+            files = value.get("openedFiles") or []
+            if self.confirm_opened_files(stream, files):
+                self.call("switchStream", result, stream=stream, reviewedFiles=files)
+
+        self.call("switchStream", result, stream=stream)
+
+    def confirm_opened_files(self, stream, files):
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Opened Perforce Files", f"{len(files)} files are open in Perforce. Switch to {stream} anyway?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setDetailedText("\n".join(files))
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return dialog.exec() == QMessageBox.StandardButton.Yes
 
     def metadata(self, action):
         number = self.selected_change()
@@ -816,11 +1189,15 @@ class WorkspacePane(QWidget):
             item = menu.addAction(link.get("name") or "Project link"); item.triggered.connect(lambda checked=False, entry=link: self.linux_action(entry.get("name", "Link"), entry.get("url", ""), entry.get("arguments", "")))
         menu.exec(self.table.viewport().mapToGlobal(point))
 
-    def sync_bisect(self):
+    def bisect_range(self):
         entries = (self.snapshot.get("state") or {}).get("BisectChanges") or []
-        passing = max((item["Change"] for item in entries if item["State"] == "Pass"), default=-1)
-        failing = min((item["Change"] for item in entries if item["State"] == "Fail" and item["Change"] > passing), default=2**31)
-        candidates = sorted(item["Change"] for item in entries if item["State"] == "Include" and passing < item["Change"] < failing)
+        passing = max((item["Change"] for item in entries if item["State"] == "Pass"), default=None)
+        failing = min((item["Change"] for item in entries if item["State"] == "Fail" and item["Change"] > (passing or -1)), default=None)
+        candidates = sorted(item["Change"] for item in entries if item["State"] == "Include" and (passing or -1) < item["Change"] < (failing or 2**31))
+        return passing, failing, candidates
+
+    def sync_bisect(self):
+        _, _, candidates = self.bisect_range()
         if not candidates: self.failed({"message": "No included bisect candidates remain between the pass/fail bounds."}); return
         self.call("update", self.update_result, mode="sync", change=candidates[len(candidates) // 2], generateProjectFiles=self.profile.generate_project_files, build=self.profile.build_after)
 
@@ -983,13 +1360,30 @@ class DesktopWindow(QMainWindow):
         dialog = InitializationDialog(self); dialog.setWindowTitle("Create / initialize UGS workspace"); layout = QVBoxLayout(dialog); form = QFormLayout(); fields = {}
         for key, label, placeholder in (("directory", "Working directory", "/home/you/work/Main"), ("stream", "Stream (blank for existing workspace)", "//Depot/Main"), ("server", "Server", "ssl:server:1666"), ("user", "User", ""), ("client", "Client name", ""), ("project", "Project name or relative path", "Game/Game.uproject")):
             edit = QLineEdit(); edit.setPlaceholderText(placeholder); fields[key] = edit; form.addRow(label, edit)
-        def browse_streams():
+        def browse_workspace(mode):
             from .discovery import PerforceBrowser
-            browser = PerforceBrowser(fields["server"].text(), fields["user"].text(), streams=True, launcher=self.store.options.get("bridge", ""), parent=dialog)
-            if browser.exec() == QDialog.DialogCode.Accepted and browser.chosen:
-                for key in ("server", "user"): fields[key].setText(browser.chosen[key])
-                fields["stream"].setText(browser.chosen["name"])
-        browse = QPushButton("Browse server streams…"); browse.clicked.connect(browse_streams); form.addRow(browse)
+            current = fields["stream" if mode == "streams" else "client"].text().strip()
+            browser = PerforceBrowser(fields["server"].text(), fields["user"].text(), mode=mode, current=current,
+                                      directory=fields["directory"].text(), select_client=True,
+                                      launcher=self.store.options.get("bridge", ""), parent=dialog)
+            if browser.exec() != QDialog.DialogCode.Accepted or not browser.chosen:
+                return
+            chosen = browser.chosen
+            for key in ("server", "user"):
+                fields[key].setText(chosen[key])
+            if mode == "streams":
+                fields["stream"].setText(chosen["name"])
+            else:
+                fields["stream"].clear()
+                fields["client"].setText(chosen["name"])
+                if not fields["directory"].text().strip():
+                    fields["directory"].setText(chosen["root"])
+        browse_row = QHBoxLayout()
+        for label, mode in (("Browse server streams…", "streams"), ("Browse existing workspaces…", "clients")):
+            browse = QPushButton(label)
+            browse.clicked.connect(lambda checked=False, mode=mode: browse_workspace(mode))
+            browse_row.addWidget(browse)
+        form.addRow(browse_row)
         layout.addLayout(form); output = QPlainTextEdit(); output.setReadOnly(True); layout.addWidget(output)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel); layout.addWidget(buttons)
         process = QProcess(dialog); process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels); process.readyReadStandardOutput.connect(lambda: output.appendPlainText(bytes(process.readAllStandardOutput()).decode("utf-8", "replace")))

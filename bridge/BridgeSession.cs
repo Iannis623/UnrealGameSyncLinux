@@ -44,7 +44,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
     public async Task<object?> ExecuteAsync(JsonElement request, CancellationToken cancellation)
     {
         string operation = request.GetProperty("operation").GetString() ?? "";
-        if (operation == "capabilities") return new { protocol = 2, sourceCore = typeof(WorkspaceUpdate).Assembly.FullName, operations = new[] { "open", "snapshot", "refresh", "configure", "update", "launch", "metadata", "bisect", "cleanScan", "cleanExecute", "cli", "archives", "diagnostics", "sdk", "tools", "login", "p4Login", "discover", "snapshotPlatforms", "issues", "toolRun", "toolLink" } };
+        if (operation == "capabilities") return new { protocol = 2, sourceCore = typeof(WorkspaceUpdate).Assembly.FullName, operations = new[] { "open", "snapshot", "refresh", "configure", "update", "launch", "metadata", "bisect", "cleanScan", "cleanExecute", "cli", "archives", "diagnostics", "sdk", "tools", "login", "p4Login", "discover", "snapshotPlatforms", "issues", "toolRun", "toolLink", "headerChange", "dismissStreamWarning", "switchStream" } };
         if (operation == "p4Login") return await PerforceLoginAsync(request, cancellation);
         if (operation == "discover") return await DiscoverAsync(request, cancellation);
         if (operation == "open") { await OpenAsync(request, cancellation); return Snapshot(); }
@@ -72,6 +72,12 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             case "issues": return await IssuesAsync(request, cancellation);
             case "toolRun": return await RunToolAsync(request, cancellation);
             case "toolLink": return await ToolLinkAsync(request, cancellation);
+            case "headerChange": return await HeaderChangeAsync(request, cancellation);
+            case "switchStream": return await SwitchWorkspaceStreamAsync(request, cancellation);
+            case "dismissStreamWarning":
+                using (new FileStream(Path.Combine(Context.UserWorkspaceSettings!.ConfigFile.Directory.FullName, "kubuntu-update.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                    Context.WorkspaceState!.Modify(state => state.StreamSwitched = false);
+                return Snapshot();
             default: throw new InvalidOperationException($"Unknown bridge operation: {operation}");
         }
     }
@@ -182,6 +188,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             return new { number = change.Number, user = change.User, client = change.Client, time = change.Time, description = change.Description, links = DescriptionLinks(change.Number, details?.Description ?? change.Description ?? ""), details, summary, investigating = events?.GetInvestigatingUsers(change.Number), bisect = c.WorkspaceState!.Current.BisectChanges.FirstOrDefault(b => b.Change == change.Number) };
         }).ToArray();
         Dictionary<Guid, ConfigObject> buildSteps = DefaultBuildSteps();
+        BuildStep[] orderedSteps = buildSteps.Values.Select(step => new BuildStep(step)).OrderBy(step => step.OrderIndex == -1 ? 10000 : step.OrderIndex).ToArray();
         (string? statusPanelColor, string? statusPanelDarkColor) = ReadStatusPanelColors(config, project.ProjectIdentifier);
         return new
         {
@@ -203,7 +210,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             categories = ConfigUtils.GetSyncCategories(config),
             presets = ConfigUtils.GetPresets(config, project.ProjectIdentifier),
             combinedFilter = ReadFilter(),
-            buildSteps = buildSteps.Values.Select(step => new BuildStep(step)).OrderBy(step => step.OrderIndex == -1 ? 10000 : step.OrderIndex),
+            buildSteps = orderedSteps,
             projectStepIds = BaseBuildSteps().Keys,
             changes,
             promotedChanges = perforce?.GetPromotedChangeNumbers(),
@@ -219,6 +226,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             message = ReadStatusPanelMessage(config, project.ProjectIdentifier),
             statusPanelColor,
             statusPanelDarkColor,
+            headerActions = HeaderActions(config, project.ProjectIdentifier, orderedSteps),
             buildNotifications = BuildNotifications(),
             issues = issues?.GetIssues().ToArray(),
             issueStatus = issues?.LastStatusMessage,

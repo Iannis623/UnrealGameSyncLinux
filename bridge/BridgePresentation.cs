@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using EpicGames.Core;
 using EpicGames.Horde;
+using EpicGames.Perforce;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using UnrealGameSync;
@@ -37,6 +38,47 @@ internal sealed partial class BridgeSession
 
         static string ToHex(Color value) => $"#{value.R:X2}{value.G:X2}{value.B:X2}";
         return (ToHex(color), ToHex(ApplicationTheme.InvertColorBrightness(color)));
+    }
+
+    object HeaderActions(ConfigFile config, string project, IReadOnlyList<BuildStep> steps)
+    {
+        IHordeClient? horde = provider?.GetService<IHordeClient>();
+        bool hasSetting(string name) => ConfigUtils.TryGetProjectSetting(config, project, name, out _);
+        ConfigUtils.TryGetProjectSetting(config, project, "ServiceBadges", out string? serviceBadges);
+        var badges = (serviceBadges ?? "").Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(name => events != null && events.TryGetLatestBadge(name, out BadgeData? badge)
+                ? new { name, url = badge.Url, result = badge.Result.ToString() }
+                : new { name, url = (string?)null, result = "Skipped" });
+        IReadOnlyList<ToolInfo> enabledTools = tools?.GetEnabledTools() ?? Array.Empty<ToolInfo>();
+        return new
+        {
+            streams = opened?.WorkspaceProjectStreamFilter,
+            hordeUrl = horde?.ServerUrl.ToString(),
+            hordeConnected = horde?.HasValidAccessToken() == true,
+            sdkInfo = hasSetting("SdkInfo"),
+            buildHealth = hasSetting("BuildHealthProject") || hasSetting("DefaultIssueFilter"),
+            editorArchive = UsingEditorArchive(),
+            badges,
+            tools = enabledTools.SelectMany(tool => tool.Settings.StatusPanelLinks.Select(link => new
+            {
+                name = tool.Name,
+                label = link.Label,
+                safeWhenBusy = tool.Settings.SafeWhenBusy,
+                plan = tool.Settings.SafeWhenBusy && tools!.GetToolPath(tool.Name) is DirectoryReference path ? BuildToolLinkPlan(link, path) : null
+            })),
+            steps = steps.Where(step => !String.IsNullOrWhiteSpace(step.StatusPanelLink) && (step.ToolId == Guid.Empty || enabledTools.Any(tool => tool.Id == step.ToolId)))
+                .Select(step => new { id = step.UniqueId, label = step.StatusPanelLink })
+        };
+    }
+
+    async Task<object> HeaderChangeAsync(JsonElement request, CancellationToken cancellation)
+    {
+        int number = Int(request, "change", 0);
+        if (number <= 0) throw new InvalidOperationException("Choose a valid changelist.");
+        List<ChangesRecord> records = await Context.PerforceClient!.GetChangesAsync(
+            ChangesOptions.LongOutput, 1, ChangeStatus.Submitted, $"//...@{number},{number}", cancellation);
+        ChangesRecord record = records.SingleOrDefault() ?? throw new InvalidOperationException($"Changelist {number} was not found.");
+        return new { number = record.Number, user = record.User, description = record.Description };
     }
 
     List<string> ProjectValues(string key)
