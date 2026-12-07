@@ -16,6 +16,8 @@ Browse changelists, see build and review status, and inspect change details alon
 
 ![Skyward Relay workspace with the current Perforce changelist selected, editor build results, change details, and the sync log](docs/screenshots/workspace.png)
 
+The header displays the app icon by default. To brand a project, place `Build/UnrealGameSync.png` next to its `.uproject` file.
+
 ### Sync filters
 
 Choose a project preset, set Global categories, and override individual choices for the current workspace.
@@ -60,7 +62,7 @@ The installer builds the bridge and its dependencies, runs the bridge's self-tes
 
 Choose **Project → Check for updates…** to check GitHub for a newer stable release. The app verifies the source archive before starting the installer in your terminal, using the Unreal Engine checkout from your last source install. Reopen the app when the terminal reports that installation succeeded. The right edge of the menu bar and **Help → About** show the installed version.
 
-Install v1.1.5 manually once if you are upgrading from v1.1.4 or earlier. Teams can configure their own package manifest URLs in **Application settings**.
+If you are upgrading from v1.1.4 or earlier, install the current release manually once. Teams can configure their own package manifest URLs in **Application settings**.
 
 ## Open your project
 
@@ -90,7 +92,7 @@ Publish this source tree. Locally built runtimes can contain licensed engine com
 For in-app updates, attach a source ZIP built from the reviewed release tag. The updater uses the versioned filename and the SHA-256 digest GitHub records for uploaded release assets.
 
 ```bash
-version=1.1.5
+version=1.1.6
 name="UnrealGameSyncLinux-${version}"
 git archive --format=zip --prefix="${name}/" --output="${name}-source.zip" "v${version}"
 ```

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kubuntu-ugs"
-version = "1.1.5"
+version = "1.1.6"
 description = "Native Linux desktop using the matching Epic UnrealGameSync source core"
 requires-python = ">=3.10"
 dependencies = ["PySide6-Essentials>=6.8,<6.11"]

@@ -10,9 +10,9 @@ from datetime import datetime
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEventLoop, QTimer, Qt
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
-from unrealgamesynclinux import APP_NAME, __version__
+from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
 from unrealgamesynclinux.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from unrealgamesynclinux.desktop_store import DesktopProfile, DesktopStore, schedule_due
 from unrealgamesynclinux.native_dialogs import WorkspaceDialog
@@ -155,6 +155,32 @@ class DesktopTests(unittest.TestCase):
             pane.table.selectRow(0)
             self.assertEqual(pane.selected_change(), 123)
             window.close()
+
+    def test_project_header_prefers_project_logo_and_falls_back_to_app_icon(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            window = DesktopWindow(DesktopStore(root / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            fallback = QIcon(str(APP_ICON)).pixmap(64, 64).toImage()
+            self.assertFalse(fallback.isNull())
+            snapshot = {"workspace": {}, "projectDirectory": str(root)}
+            pane.apply_snapshot(snapshot)
+            self.assertFalse(pane.logo.isHidden())
+            self.assertEqual(pane.logo.pixmap().toImage(), fallback)
+
+            project_file = root / "Build" / "UnrealGameSync.png"
+            project_file.parent.mkdir()
+            project_logo = QPixmap(180, 90)
+            project_logo.fill(QColor("#a15e28"))
+            self.assertTrue(project_logo.save(str(project_file)))
+            pane.apply_snapshot(snapshot)
+            self.assertEqual(pane.logo.pixmap().width(), 150)
+            self.assertEqual(pane.logo.pixmap().toImage().pixelColor(20, 20), QColor("#a15e28"))
+
+            project_file.write_bytes(b"invalid image")
+            pane.apply_snapshot(snapshot)
+            self.assertEqual(pane.logo.pixmap().toImage(), fallback)
 
     def test_project_header_uses_theme_tints_and_clears_on_refresh(self):
         with tempfile.TemporaryDirectory() as folder:

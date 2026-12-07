@@ -337,10 +337,15 @@ class WorkspacePane(QWidget):
         if not isinstance(value, dict) or "workspace" not in value: return
         self.snapshot = value; self.ready = True
         self.header.set_tints(value.get("statusPanelColor") or "", value.get("statusPanelDarkColor") or "")
-        logo_file = Path(value.get("projectDirectory", "")) / "Build/UnrealGameSync.png"
-        if logo_file.is_file():
-            logo = QPixmap(str(logo_file)); self.logo.setPixmap(logo.scaled(150, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)); self.logo.setVisible(not logo.isNull())
-        else: self.logo.hide()
+        logo = QPixmap()
+        if project_directory := value.get("projectDirectory"):
+            logo.load(str(Path(project_directory) / "Build/UnrealGameSync.png"))
+        if logo.isNull():
+            logo = QIcon(str(APP_ICON)).pixmap(64, 64)
+        else:
+            logo = logo.scaled(150, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.logo.setPixmap(logo)
+        self.logo.setVisible(not logo.isNull())
         message = value.get("message") or ""
         if self.branch_message != message:
             self.branch_message = message
