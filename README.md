@@ -9,24 +9,28 @@ The desktop supports project and stream discovery, changelist history, selected-
 - Linux x86-64. The desktop has been exercised on KDE.
 - Python 3.10 or later, with `venv` and the system libraries used by Qt.
 - A compatible Unreal Engine source checkout that you can build under your Unreal Engine license. You need the .NET 10 generation of UnrealGameSync, including its shared library, CLI, monitors, and platform dependencies. Different engine branches can have different UGS APIs.
-- A .NET 10 SDK. If your engine checkout provides a compatible SDK, you can pass the path to its `dotnet` executable.
+- A .NET 10 SDK, either bundled with your Unreal source checkout or installed separately.
 - Access to your project's Perforce server. Install Perforce's Linux CLI or P4V separately if you use their terminal or desktop integrations.
 
 This repository contains the original client and adapter source. It ships without Unreal Engine source, compiled UnrealGameSync, the official Epic icon, preconfigured projects, or a runnable backend. The bridge was developed against the Unreal Engine 5.8 generation of UGS. Compatibility with every upstream release has not been established.
 
 ## Build and install
 
-In the repository directory on a Debian or Ubuntu based desktop:
+Download and extract the source archive from [GitHub Releases](https://github.com/Iannis623/UnrealGameSyncLinux/releases), or clone this repository. On Kubuntu and other Debian-based desktops, install the system dependencies once.
 
 ```bash
 sudo apt install python3 python3-venv libxcb-cursor0 libxkbcommon-x11-0
-python3 build_backend.py --engine /path/to/UnrealEngine/Engine
-bash install.sh
 ```
 
-If `dotnet` is missing from your PATH, add `--dotnet /path/to/dotnet` to the build command. Set up your Unreal Engine source checkout and its dependencies using the instructions for that checkout before building. The command above builds only the UGS bridge and its dependencies, and puts its artifacts in the ignored `runtime/` and `work/` directories.
+Set up Unreal's source dependencies using the instructions for your checkout. Then run this from the extracted source or repository directory.
 
-The installer creates a per-user Python environment, copies your locally built runtime, runs its self-test, and adds **UnrealGameSyncLinux** to your application menu. Launch it from a terminal with `unrealgamesynclinux` or `~/.local/bin/unrealgamesynclinux`. The previous `kubuntu-ugs` command works as an alias, and both commands use your existing per-user configuration.
+```bash
+bash install.sh --engine /path/to/UnrealEngine/Engine
+```
+
+Pass either the checkout or its `Engine` directory. The installer uses the engine's bundled Linux .NET 10 SDK when available, then looks for `dotnet` on your PATH. Add `--dotnet /path/to/dotnet` to select an SDK explicitly. The initial build downloads Python and .NET dependencies from PyPI and NuGet.
+
+The installer builds the bridge and its dependencies, runs the bridge's self-test, and adds **UnrealGameSyncLinux** to your application menu. It installs per user and preserves your existing configuration. Launch it with `unrealgamesynclinux` or `~/.local/bin/unrealgamesynclinux`. The previous `kubuntu-ugs` command works as an alias.
 
 ## Open your project
 
@@ -47,7 +51,7 @@ python -m pip install -e .
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-After a local backend build, run `./runtime/UgsBridge --self-test`. To start the frontend from the development checkout, use `UGS_BRIDGE="$PWD/runtime/UgsBridge" python -m unrealgamesynclinux`.
+To keep a backend build in the development checkout, run `python3 build_backend.py --engine /path/to/UnrealEngine/Engine`. You can test it with `./runtime/UgsBridge --self-test`, install it with `bash install.sh`, or start the development frontend with `UGS_BRIDGE="$PWD/runtime/UgsBridge" python -m unrealgamesynclinux`.
 
 ## Publishing and contributions
 

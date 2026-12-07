@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import venv
-import platform
 import uuid
 
 from unrealgamesynclinux import APP_COMMAND, APP_ICON, APP_NAME, __version__, desktop_quote
@@ -55,6 +56,8 @@ def update_existing_autostart(launcher: Path, legacy: Path, install_prefix: Path
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"Install {APP_NAME} for the current user")
+    parser.add_argument("--engine", type=Path, help="Local Unreal Engine source checkout (or its Engine directory)")
+    parser.add_argument("--dotnet", type=Path, help="Path to a .NET 10 SDK executable for the backend build")
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local" / "share" / "kubuntu-ugs", help="Installation directory (default: ~/.local/share/kubuntu-ugs)")
     parser.add_argument("--pip-bootstrap", type=Path, help="Local pip.pyz to use if system Python lacks ensurepip")
     args = parser.parse_args()
@@ -67,17 +70,55 @@ def main() -> int:
         parser.error("Python 3.10 or newer is required.")
     if os.geteuid() == 0:
         parser.error("Run as your desktop user, without sudo.")
-    source = Path(__file__).resolve().parent
     if platform.machine().lower() not in ("x86_64", "amd64"):
         parser.error("This installer supports Linux x64.")
-    local_runtime = source / "runtime"
+    if args.dotnet and not args.engine:
+        parser.error("--dotnet requires --engine.")
+
+    source = Path(__file__).resolve().parent
+    target = args.prefix.expanduser().resolve()
+    if args.engine is None:
+        return install_release(source, source / "runtime", target, bootstrap)
+
+    engine = args.engine.expanduser().resolve()
+    if (engine / "Engine" / "Source").is_dir():
+        engine = engine / "Engine"
+    bundled_sdk = engine / "Binaries/ThirdParty/DotNet/10.0/linux-x64/dotnet"
+    if args.dotnet:
+        dotnet = shutil.which(str(args.dotnet.expanduser().resolve()))
+    else:
+        dotnet = shutil.which(str(bundled_sdk)) or shutil.which("dotnet")
+    if not dotnet:
+        parser.error("A .NET 10 SDK is required. Install it or pass --dotnet /path/to/dotnet.")
+
+    with tempfile.TemporaryDirectory(prefix="unrealgamesynclinux-build-") as directory:
+        build = Path(directory)
+        runtime = build / "runtime"
+        print("Building the UnrealGameSync backend from your local Engine source.", flush=True)
+        try:
+            subprocess.run(
+                [
+                    sys.executable, str(source / "build_backend.py"), "--engine", str(engine),
+                    "--dotnet", dotnet, "--output", str(runtime),
+                    "--artifacts-path", str(build / "artifacts"),
+                ],
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"Backend build failed: {exc}. The previous launcher is preserved.", file=sys.stderr)
+            return 1
+        return install_release(source, runtime, target, bootstrap)
+
+
+def install_release(source: Path, local_runtime: Path, target: Path, bootstrap: Path | None) -> int:
     local_backend = local_runtime / "UgsBridge"
     if not local_backend.is_file():
-        parser.error("Build the backend first with python3 build_backend.py --engine /path/to/UnrealEngine/Engine")
+        print("The Linux backend is missing. Run bash install.sh --engine /path/to/UnrealEngine/Engine.", file=sys.stderr)
+        return 1
     with local_backend.open("rb") as backend_file:
         if backend_file.read(4) != b"\x7fELF":
-            parser.error("The local backend is not a Linux ELF executable.")
-    target = args.prefix.expanduser().resolve()
+            print("The local backend is not a Linux ELF executable.", file=sys.stderr)
+            return 1
     target.mkdir(parents=True, exist_ok=True)
     release = target / "releases" / (f"{__version__}-" + uuid.uuid4().hex[:10])
     release.mkdir(parents=True, exist_ok=True)

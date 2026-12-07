@@ -28,13 +28,14 @@ parser.add_argument("--engine", required=True, type=Path, help="Unreal Engine's 
 parser.add_argument("--dotnet", default="dotnet", help="Path to a compatible .NET 10 SDK executable")
 parser.add_argument("--runtime", default="linux-x64", choices=["linux-x64"])
 parser.add_argument("--output", type=Path)
+parser.add_argument("--artifacts-path", type=Path, help="Directory for intermediate build files")
 args = parser.parse_args()
 source = Path(__file__).resolve().parent
 engine = args.engine.expanduser().resolve()
 if not (engine / "Source/Programs/UnrealGameSync/UnrealGameSyncShared/UnrealGameSyncShared.csproj").is_file():
     parser.error("Matching UnrealGameSyncShared source was not found under --engine.")
 output = (args.output or source / "runtime").resolve()
-artifacts = source / "work" / "dotnet"
+artifacts = (args.artifacts_path or source / "work" / "dotnet").resolve()
 environment = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1")
 publish_args = [args.dotnet, "publish", str(source / "bridge/UgsBridge.csproj"), f"-p:UEEngineRoot={engine}", "--artifacts-path", str(artifacts), "-r", args.runtime, "--self-contained", "true", "-o", str(output)]
 if (cleanup_defaults := read_cleanup_defaults(engine)) is not None:
