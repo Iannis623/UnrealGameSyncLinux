@@ -19,6 +19,7 @@
     <Compile Include="$(UgsRoot)/UnrealGameSync/IssueMonitor.cs" />
     <Compile Include="$(UgsRoot)/UnrealGameSync/FindFoldersToCleanTask.cs" />
     <Compile Include="$(UgsRoot)/UnrealGameSync/DeleteFilesTask.cs" />
+    <EmbeddedResource Include="$(UgsCleanupDefaults)" LogicalName="UgsCleanupDefaults.json" Condition="'$(UgsCleanupDefaults)' != ''" />
     <ProjectReference Include="$(UgsRoot)/UnrealGameSyncShared/UnrealGameSyncShared.csproj" />
     <PackageReference Include="Serilog" Version="2.10.0" />
     <PackageReference Include="Serilog.Sinks.Console" Version="4.0.1" />

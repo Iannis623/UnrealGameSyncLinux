@@ -28,7 +28,7 @@ from .app import apply_theme
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
 from .desktop_store import DesktopProfile, DesktopStore, schedule_due
-from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceDialog
+from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceCleanupDialog, WorkspaceDialog
 
 
 INITIAL_HISTORY_LIMIT = 100
@@ -1062,10 +1062,24 @@ class WorkspacePane(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted: self.call("configure", self.apply_snapshot, notificationSettings=dialog.value())
 
     def clean_workspace(self):
+        def completed(value):
+            summary = f"Cleanup complete · {value.get('synced', 0)} restored · {value.get('deleted', 0)} files removed · {value.get('removedFolders', 0)} folders removed"
+            self.log_text(summary + "\n")
+            self.call("snapshot", self.apply_snapshot)
+
         def choose(value):
-            dialog = ChoicesDialog("Clean workspace — review files", value["candidates"], self)
-            if dialog.exec() == QDialog.DialogCode.Accepted: self.call("cleanExecute", token=value["token"], ids=dialog.selected_ids())
-        self.call("cleanScan", choose)
+            if "page" not in value:
+                dialog = ChoicesDialog("Clean workspace — review files", value["candidates"], self)
+                if dialog.exec() == QDialog.DialogCode.Accepted and (selected := dialog.selected_ids()):
+                    self.call("cleanExecute", completed, token=value["token"], ids=selected)
+                return
+            dialog = WorkspaceCleanupDialog(value, self.call, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected > 0:
+                self.call("cleanExecute", completed, token=value["token"], useSelection=True)
+            else:
+                self.call("cleanDiscard", lambda _: None, token=value["token"])
+
+        self.call("cleanScan", choose, paged=True)
 
     def perforce_picker(self, mode, current="", *, entire_workspace=False):
         from .discovery import PerforceBrowser

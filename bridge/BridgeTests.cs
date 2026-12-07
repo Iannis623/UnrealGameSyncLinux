@@ -53,6 +53,35 @@ internal static class BridgeTests
         Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Release/Game.uproject") == "Archived release notice", "archive project override selects its message");
         Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Release/Fallback.uproject") == "Release notice", "empty archive project message falls back to the branch notice");
         Check(BridgeSession.ReadStatusPanelMessage(new ConfigFile(), "//Fixture/Main/Game.uproject") == null, "absent branch message remains hidden");
+        ConfigFile cleanup = new();
+        cleanup.Parse(new[]
+        {
+            "[Default]", "SafeToDeleteFolders=Scratch", "SafeToDeleteExtensions=.tmp",
+            "[//Fixture/Main]", "SafeToDeleteFolders= /Custom\\Generated/ ", "SafeToDeleteExtensions=.generated.dat"
+        });
+        CleanupRules fixtureDefaults = new(["/Intermediate/"], [".pdb"]);
+        CleanupRules mainRules = CleanupRules.ForProject(cleanup, "//Fixture/Main/Game/Game.uproject", fixtureDefaults);
+        Check(mainRules.IsSafeFolder("Game/INTERMEDIATE") && mainRules.IsSafeFolder("Game/Custom/Generated"), "cleanup combines built-in and stream folder rules");
+        Check(!mainRules.IsSafeFolder("Game/MyIntermediate") && !mainRules.IsSafeFolder("Game/Scratch"), "cleanup folder matching uses path boundaries and stream settings take priority");
+        Check(mainRules.IsSafeFile("Editor.PDB") && mainRules.IsSafeFile("Asset.generated.dat") && !mainRules.IsSafeFile("Notes.txt"), "cleanup combines extension rules and leaves unknown files unchecked");
+        Check(CleanupRules.ForProject(cleanup, "//Fixture/Other/Game.uproject", fixtureDefaults).IsSafeFile("Project.tmp"), "cleanup uses default project extensions when no stream setting exists");
+        if (typeof(CleanupRules).Assembly.GetManifestResourceInfo("UgsCleanupDefaults.json") != null)
+            Check(CleanupRules.WindowsDefaults.Folders.Length > 0 && CleanupRules.WindowsDefaults.Extensions.Length > 0, "cleanup defaults are loaded from the local engine build");
+        string fixtureDirectory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        CleanupNode cleanupRoot = new("root", new DirectoryInfo(fixtureDirectory)) { Children = [] };
+        CleanupNode group = new("group", new DirectoryInfo(Path.Combine(fixtureDirectory, "Group")), cleanupRoot) { Children = [], Prunable = true };
+        group.Children.Add(new CleanupNode("local", new FileInfo(Path.Combine(fixtureDirectory, "Group", "Local.txt")), group, "delete"));
+        group.Children.Add(new CleanupNode("generated", new FileInfo(Path.Combine(fixtureDirectory, "Group", "Build.pdb")), group, "delete", true));
+        cleanupRoot.Children.Add(group);
+        for (int index = 0; index < 110; index++)
+            cleanupRoot.Children.Add(new CleanupNode(index.ToString(), new FileInfo(Path.Combine(fixtureDirectory, $"File{index}.txt")), cleanupRoot, "sync", true));
+        cleanupRoot.Initialize();
+        JsonElement firstPage = JsonSerializer.SerializeToElement(cleanupRoot.Page(0), BridgeHost.Json);
+        Check(firstPage.GetProperty("entries").GetArrayLength() == 100 && firstPage.GetProperty("next").GetInt32() == 100, "cleanup preview caps the page size");
+        Check(cleanupRoot.Selected == 111 && !cleanupRoot.SelectedNodes().Contains(group), "partial folders are excluded from directory removal");
+        Check(group.Toggle(true).Single() == cleanupRoot && cleanupRoot.Selected == 112 && cleanupRoot.SelectedNodes().Contains(group), "checking a folder selects its leaves and eligible empty directory");
+        cleanupRoot.Apply(CleanupPreset.Missing);
+        Check(cleanupRoot.Selected == 110 && group.Selected == 0, "missing-file preset excludes folder deletions");
         BaseArchiveChannel a = new PerforceArchiveChannel("A", "Editor", "//fixture/a.zip", null);
         BaseArchiveChannel b = new PerforceArchiveChannel("B", "Editor", "//fixture/b.zip", null);
         var preferred = BridgeSession.ChannelsByPreference(new[] { a, b }, new[] { new ArchiveSettings(true, "Editor", new[] { "B", "A" }) });

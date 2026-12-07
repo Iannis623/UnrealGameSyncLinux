@@ -14,12 +14,12 @@ import re
 import uuid
 from typing import Any
 
-from PySide6.QtCore import Qt, QTime
+from PySide6.QtCore import QSignalBlocker, Qt, QTime
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
-    QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .desktop_store import DesktopProfile
@@ -535,6 +535,166 @@ class ChoicesDialog(_Dialog):
 
     def selected_ids(self) -> list[str]:
         return [str(self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)) for row in range(self.table.rowCount()) if self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+
+class WorkspaceCleanupDialog(_Dialog):
+    def __init__(self, preview: dict[str, Any], request, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Clean Workspace")
+        self.resize(820, 560)
+        self.request = request
+        self.token = preview["token"]
+        self.root_id = preview["root"]
+        self.total, self.selected = preview["total"], preview["selected"]
+        self.items = {}
+        self.loaded = set()
+        self.busy = False
+        self.closed = False
+        self.finished.connect(lambda _: setattr(self, "closed", True))
+        self.tree = QTreeWidget()
+        self.tree.setAccessibleName("Workspace cleanup tree")
+        self.tree.setHeaderLabels(["Workspace path", "Action"])
+        self.tree.setUniformRowHeights(True)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Review the checked files and folders before cleaning."))
+        self.presets = QWidget()
+        presets = QHBoxLayout(self.presets)
+        presets.setContentsMargins(0, 0, 0, 0)
+        for label, selection in (("Use Defaults", "defaults"), ("Missing Files", "missing"), ("Empty Folders", "empty"), ("Select All", "all"), ("Clear Selection", "none")):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, selection=selection: self.apply_selection(selection))
+            presets.addWidget(button)
+        presets.addStretch()
+        layout.addWidget(self.presets)
+        layout.addWidget(self.tree, 1)
+        self.summary = QLabel()
+        layout.addWidget(self.summary)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.clean = buttons.addButton("Clean Selected", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.add_page(self.root_id, 0, preview["page"])
+        self.tree.itemExpanded.connect(self.expand_folder)
+        self.tree.itemClicked.connect(self.load_more)
+        self.tree.itemActivated.connect(self.load_more)
+        self.tree.itemChanged.connect(self.change_item)
+        self.update_summary()
+
+    def add_page(self, identifier, offset, page):
+        parent = self.items.get(identifier, self.tree.invisibleRootItem())
+        with QSignalBlocker(self.tree):
+            if offset and parent.childCount():
+                parent.removeChild(parent.child(parent.childCount() - 1))
+            for entry in page["entries"]:
+                label = {"delete": "Remove local file", "emptyDirectory": "Remove empty folder", "pruneDirectory": "Remove when empty"}.get(entry["action"], "")
+                if entry["action"] == "sync":
+                    label = "Restore synced version" if entry["existing"] else "Restore missing file"
+                item = QTreeWidgetItem(parent, [entry["name"], label])
+                self.items[entry["id"]] = item
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setData(0, Qt.ItemDataRole.UserRole, entry)
+                self.set_check_count(item, entry["selected"])
+                if entry["expandable"]:
+                    item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+            if page["next"] is not None:
+                more = QTreeWidgetItem(parent, ["Load more…"])
+                more.setData(0, Qt.ItemDataRole.UserRole, {"parent": identifier, "offset": page["next"]})
+        self.loaded.add(identifier)
+
+    @staticmethod
+    def set_check_count(item, count):
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        data["selected"] = count
+        item.setData(0, Qt.ItemDataRole.UserRole, data)
+        state = Qt.CheckState.Unchecked if count == 0 else Qt.CheckState.Checked if count == data["total"] else Qt.CheckState.PartiallyChecked
+        item.setCheckState(0, state)
+
+    def expand_folder(self, item):
+        if not (entry := item.data(0, Qt.ItemDataRole.UserRole)) or "id" not in entry:
+            return
+        if entry["id"] not in self.loaded:
+            self.fetch_page(entry["id"], 0)
+
+    def load_more(self, item, *_):
+        entry = item.data(0, Qt.ItemDataRole.UserRole)
+        if entry and "offset" in entry:
+            self.fetch_page(entry["parent"], entry["offset"])
+
+    def fetch_page(self, identifier, offset):
+        self.send("cleanPage", lambda page: self.add_page(identifier, offset, page), node=identifier, offset=offset)
+
+    def change_item(self, item, column):
+        entry = item.data(0, Qt.ItemDataRole.UserRole)
+        if self.busy or column != 0 or not entry or "id" not in entry:
+            return
+        checked = item.checkState(0) == Qt.CheckState.Checked
+
+        def updated(value):
+            self.selected = value["selected"]
+            with QSignalBlocker(self.tree):
+                pending = [item]
+                while pending:
+                    child = pending.pop()
+                    data = child.data(0, Qt.ItemDataRole.UserRole)
+                    if data and "total" in data:
+                        self.set_check_count(child, data["total"] if checked else 0)
+                        pending.extend(child.child(index) for index in range(child.childCount()))
+                for update in value["updates"]:
+                    if ancestor := self.items.get(update["id"]):
+                        self.set_check_count(ancestor, update["selected"])
+
+        self.send("cleanSelect", updated, revert=lambda: self.set_check_count(item, entry["selected"]),
+                  node=entry["id"], checked=checked)
+
+    def apply_selection(self, selection):
+        def updated(value):
+            self.selected = value["selected"]
+            with QSignalBlocker(self.tree):
+                self.tree.clear()
+                self.items.clear()
+                self.loaded.clear()
+            self.add_page(self.root_id, 0, value["page"])
+
+        self.send("cleanSelect", updated, preset=selection)
+
+    def send(self, operation, done, *, revert=None, **payload):
+        if self.busy or self.closed:
+            return
+        self.busy = True
+        self.update_summary()
+
+        def completed(value):
+            if self.closed:
+                return
+            done(value)
+            self.busy = False
+            self.update_summary()
+
+        def failed(value):
+            if self.closed:
+                return
+            if revert:
+                with QSignalBlocker(self.tree):
+                    revert()
+            self.busy = False
+            self.update_summary()
+            self.summary.setText(value.get("message", "Cleanup preview could not be updated."))
+
+        self.request(operation, completed, on_error=failed, token=self.token, **payload)
+
+    def update_summary(self):
+        self.tree.setEnabled(not self.busy)
+        self.presets.setEnabled(not self.busy and self.total > 0)
+        self.clean.setEnabled(not self.busy and self.selected > 0)
+        self.summary.setText(f"{self.selected:,} of {self.total:,} items selected" if self.total else "No cleanup candidates found.")
+
+    def accept(self):
+        if not self.busy and self.selected > 0:
+            super().accept()
 
 
 class ScheduleDialog(_Dialog):

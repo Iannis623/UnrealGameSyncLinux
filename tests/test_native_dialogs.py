@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import Mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from kubuntu_ugs.desktop_store import DesktopProfile
-from kubuntu_ugs.native_dialogs import ArchiveDialog, BuildStepsDialog, FilterDialog, JSONDialog, ScheduleDialog
+from kubuntu_ugs.native_dialogs import ArchiveDialog, BuildStepsDialog, FilterDialog, JSONDialog, ScheduleDialog, WorkspaceCleanupDialog
 
 
 APP = QApplication.instance() or QApplication([])
@@ -48,6 +49,41 @@ def test_schedule_and_json_round_trip():
 
 
 class NativeDialogsTests(unittest.TestCase):
+    def test_workspace_cleanup_presets_and_folder_checkboxes(self):
+        def entry(identifier, name, action, selected, total=1, expandable=False, existing=True):
+            return dict(id=identifier, name=name, action=action, selected=selected, total=total,
+                        expandable=expandable, existing=existing)
+
+        request = Mock()
+        game = entry("game", "Game", "folder", 2, total=4, expandable=True)
+        modified = entry("modified", "Edit.cpp", "sync", 0)
+        preview = {"root": "root", "token": "preview", "selected": 2, "total": 4, "page": {"entries": [game], "next": None}}
+        dialog = WorkspaceCleanupDialog(preview, request)
+        self.addCleanup(dialog.close)
+        group = dialog.tree.topLevelItem(0)
+        self.assertEqual(group.checkState(0), Qt.CheckState.PartiallyChecked)
+        dialog.expand_folder(group)
+        self.assertEqual(request.call_args.args[0], "cleanPage")
+        self.assertEqual(request.call_args.kwargs["node"], "game")
+        request.call_args.args[1]({"entries": [modified], "next": 1})
+        self.assertEqual(group.child(0).checkState(0), Qt.CheckState.Unchecked)
+        dialog.load_more(group.child(1))
+        self.assertEqual(request.call_args.kwargs["offset"], 1)
+        request.call_args.args[1]({"entries": [entry("generated", "Generated.o", "delete", 1)], "next": None})
+        group.setCheckState(0, Qt.CheckState.Checked)
+        self.assertEqual(request.call_args.args[0], "cleanSelect")
+        self.assertTrue(request.call_args.kwargs["checked"])
+        request.call_args.args[1]({"selected": 4, "updates": [{"id": "root", "selected": 4}]})
+        self.assertEqual(group.child(0).checkState(0), Qt.CheckState.Checked)
+        self.assertEqual(dialog.selected, 4)
+        dialog.apply_selection("none")
+        request.call_args.args[1]({"selected": 0, "page": {"entries": [dict(game, selected=0)], "next": None}})
+        self.assertFalse(dialog.clean.isEnabled())
+        dialog.apply_selection("defaults")
+        request.call_args.args[1]({"selected": 2, "page": preview["page"]})
+        self.assertEqual(dialog.tree.topLevelItem(0).checkState(0), Qt.CheckState.PartiallyChecked)
+        self.assertTrue(dialog.clean.isEnabled())
+
     def test_build_dependencies_and_custom_scheduled_selector_survive_editing(self):
         dependency = "6e9f0661-2a5f-46da-b937-e43714e656e4"
         step = {"UniqueId": "09ab387b-d8f8-4a77-a623-d8665e699c67", "Type": "Other", "Description": "Test", "FileName": "/bin/true", "Requires": [dependency], "LocalCompileRequires": []}

@@ -44,10 +44,15 @@ internal sealed partial class BridgeSession : IAsyncDisposable
     public async Task<object?> ExecuteAsync(JsonElement request, CancellationToken cancellation)
     {
         string operation = request.GetProperty("operation").GetString() ?? "";
-        if (operation == "capabilities") return new { protocol = 2, sourceCore = typeof(WorkspaceUpdate).Assembly.FullName, operations = new[] { "open", "snapshot", "refresh", "configure", "update", "launch", "metadata", "bisect", "cleanScan", "cleanExecute", "cli", "archives", "diagnostics", "sdk", "tools", "login", "p4Login", "discover", "snapshotPlatforms", "issues", "toolRun", "toolLink", "headerChange", "dismissStreamWarning", "switchStream" } };
+        if (operation == "capabilities") return new { protocol = 2, sourceCore = typeof(WorkspaceUpdate).Assembly.FullName, operations = new[] { "open", "snapshot", "refresh", "configure", "update", "launch", "metadata", "bisect", "cleanScan", "cleanPage", "cleanSelect", "cleanDiscard", "cleanExecute", "cli", "archives", "diagnostics", "sdk", "tools", "login", "p4Login", "discover", "snapshotPlatforms", "issues", "toolRun", "toolLink", "headerChange", "dismissStreamWarning", "switchStream" } };
         if (operation == "p4Login") return await PerforceLoginAsync(request, cancellation);
         if (operation == "discover") return await DiscoverAsync(request, cancellation);
         if (operation == "open") { await OpenAsync(request, cancellation); return Snapshot(); }
+        if (operation == "cleanDiscard")
+        {
+            if (Text(request, "token") == cleanToken) ClearCleanPreview();
+            return null;
+        }
         RefreshGlobals();
         if (needsReopen && operation is not ("snapshot" or "diagnostics")) throw new InvalidOperationException("The stream/view changed. Reopen this project before another operation.");
         if (operation == "cli") return await CliAsync(request);
@@ -61,7 +66,9 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             case "launch": return Launch(request);
             case "metadata": return Metadata(request);
             case "bisect": return Bisect(request);
-            case "cleanScan": return await ScanCleanAsync(cancellation);
+            case "cleanScan": return await ScanCleanAsync(request, cancellation);
+            case "cleanPage": return CleanPage(request);
+            case "cleanSelect": return CleanSelect(request);
             case "cleanExecute": return await ExecuteCleanAsync(request, cancellation);
             case "archives": channels = await EnumerateArchivesAsync(cancellation); return ArchiveDtos();
             case "diagnostics": return new { directory, configuration, core = typeof(WorkspaceUpdate).Assembly.FullName, runtime = Environment.Version.ToString(), os = System.Runtime.InteropServices.RuntimeInformation.OSDescription, perforce = perforce!.LastStatusMessage, metadata = events!.LastStatusMessage, state = Context.WorkspaceState!.Current, project = Context.ProjectInfo!.ProjectIdentifier };
@@ -268,6 +275,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
 
     async ValueTask DisposeContextAsync()
     {
+        ClearCleanPreview();
         events?.Dispose(); events = null;
         ((IDisposable?)issues)?.Dispose(); issues = null;
         tools?.Dispose(); tools = null;
