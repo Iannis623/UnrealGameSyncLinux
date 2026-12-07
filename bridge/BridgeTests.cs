@@ -24,6 +24,35 @@ internal static class BridgeTests
         Check(LatestChangeType.LatestGoodChange().Good && LatestChangeType.LatestStarredChange().Starred, "shared latest-change policy");
         JsonElement json = JsonSerializer.SerializeToElement(new WorkspaceState { CurrentChangeNumber = 123, LastBuiltChangeNumber = 120 }, BridgeHost.Json);
         Check(json.GetProperty("CurrentChangeNumber").GetInt32() == 123, "authoritative state serialization");
+        ConfigFile colors = new();
+        colors.Parse(new[]
+        {
+            "[Default]", "StatusPanelColor=#abc",
+            "[//Fixture/Main]", "StatusPanelColor=LightBlue",
+            "[//Fixture/Main/Game/Game.uproject]", "StatusPanelColor=#FFFFFF",
+            "[//Fixture/Broken]", "StatusPanelColor=invalid"
+        });
+        Check(BridgeSession.ReadStatusPanelColors(colors, "//Fixture/Main/Game/Game.uproject") == ("#FFFFFF", "#000000"), "project header takes priority and inverts lightness for dark theme");
+        Check(BridgeSession.ReadStatusPanelColors(colors, "//Fixture/Main/Other.uproject").Light == "#ADD8E6", "project header inherits the stream color");
+        Check(BridgeSession.ReadStatusPanelColors(colors, "//Fixture/Other/Game.uproject").Light == "#AABBCC", "project header inherits the default color");
+        Check(BridgeSession.ReadStatusPanelColors(colors, "//Fixture/Broken/Game.uproject") == (null, null), "invalid project header color leaves the theme intact");
+        ConfigFile messages = new();
+        messages.Parse(new[]
+        {
+            "[Default]", "Message=Default notice",
+            "[//Fixture/Main]", "Message=Main **notice**",
+            "[//Fixture/Main/Game/Game.uproject]", "Message=Project notice",
+            "[//Fixture/Release]", "Message=Release notice", "CloudArchivesProjectOverride=//Archives/Published",
+            "[//Fixture/Release/Fallback.uproject]", "CloudArchivesProjectOverride=//Archives/Blank",
+            "[//Archives/Published]", "Message=Archived release notice",
+            "[//Archives/Blank]", "Message="
+        });
+        Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Main/Game/Game.uproject") == "Project notice", "project branch message takes priority");
+        Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Main/Other.uproject") == "Main **notice**", "branch message inherits the stream and preserves Markdown");
+        Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Other/Game.uproject") == "Default notice", "branch message inherits the default notice");
+        Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Release/Game.uproject") == "Archived release notice", "archive project override selects its message");
+        Check(BridgeSession.ReadStatusPanelMessage(messages, "//Fixture/Release/Fallback.uproject") == "Release notice", "empty archive project message falls back to the branch notice");
+        Check(BridgeSession.ReadStatusPanelMessage(new ConfigFile(), "//Fixture/Main/Game.uproject") == null, "absent branch message remains hidden");
         BaseArchiveChannel a = new PerforceArchiveChannel("A", "Editor", "//fixture/a.zip", null);
         BaseArchiveChannel b = new PerforceArchiveChannel("B", "Editor", "//fixture/b.zip", null);
         var preferred = BridgeSession.ChannelsByPreference(new[] { a, b }, new[] { new ArchiveSettings(true, "Editor", new[] { "B", "A" }) });

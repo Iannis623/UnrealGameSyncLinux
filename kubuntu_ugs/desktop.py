@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import html
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import shlex
 import sys
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl
-from PySide6.QtGui import QAction, QColor, QIcon, QPixmap, QTextCursor
+from PySide6.QtGui import QAction, QColor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
@@ -84,11 +85,37 @@ def change_visible(change: dict, profile: DesktopProfile, search: str = "", excl
     return search.casefold() in f"{change.get('number')} {change.get('user')} {description}".casefold()
 
 
+class ProjectHeader(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.light_tint = QColor()
+        self.dark_tint = QColor()
+
+    def set_tints(self, light: str, dark: str):
+        light_tint, dark_tint = QColor(light), QColor(dark)
+        if (self.light_tint, self.dark_tint) != (light_tint, dark_tint):
+            self.light_tint, self.dark_tint = light_tint, dark_tint
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        background = self.palette().color(QPalette.ColorRole.Window)
+        tint = self.dark_tint if background.lightnessF() < 0.5 and self.dark_tint.isValid() else self.light_tint
+        if tint.isValid():
+            half_width = self.width() / 2
+            gradient = QLinearGradient(self.width(), 0, half_width, half_width)
+            gradient.setColorAt(0, tint)
+            gradient.setColorAt(1, background)
+            with QPainter(self) as painter:
+                painter.fillRect(self.rect(), gradient)
+
+
 class WorkspacePane(QWidget):
     def __init__(self, owner: "DesktopWindow", profile: DesktopProfile):
         super().__init__()
         self.owner, self.profile = owner, profile
         self.snapshot: dict = {}
+        self.branch_message = ""
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
@@ -109,11 +136,27 @@ class WorkspacePane(QWidget):
 
     def create_ui(self):
         layout = QVBoxLayout(self)
+        self.header = ProjectHeader()
+        header_layout = QVBoxLayout(self.header)
         self.overview = QLabel("Project not connected")
         self.overview.setTextFormat(Qt.TextFormat.PlainText)
         self.overview.setWordWrap(True)
-        summary_row = QHBoxLayout(); self.logo = QLabel(); self.logo.setMaximumSize(150, 80); self.logo.hide(); summary_row.addWidget(self.logo); summary_row.addWidget(self.overview, 1); layout.addLayout(summary_row)
-        self.message = QTextBrowser(); self.message.setOpenExternalLinks(True); self.message.setMaximumHeight(75); self.message.hide(); layout.addWidget(self.message)
+        summary_row = QHBoxLayout(); self.logo = QLabel(); self.logo.setMaximumSize(150, 80); self.logo.hide(); summary_row.addWidget(self.logo); summary_row.addWidget(self.overview, 1); header_layout.addLayout(summary_row)
+        self.message = QTextBrowser()
+        self.message.setAccessibleName("Branch message")
+        self.message.setOpenExternalLinks(True)
+        self.message.setFixedHeight(36)
+        self.message.setStyleSheet("QTextBrowser { background: transparent; border: 0; border-top: 1px dotted palette(mid); }")
+        document = self.message.document()
+        text_options = document.defaultTextOption()
+        text_options.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        document.setDefaultTextOption(text_options)
+        document.documentLayout().documentSizeChanged.connect(
+            lambda size: self.message.setFixedHeight(max(36, min(75, ceil(size.height()) + 8)))
+        )
+        self.message.hide()
+        header_layout.addWidget(self.message)
+        layout.addWidget(self.header)
         toolbar = QHBoxLayout()
         self.reopen = QPushButton("Open / reconnect"); self.reopen.clicked.connect(self.connect_backend); toolbar.addWidget(self.reopen)
         self.refresh = QPushButton("Refresh"); self.refresh.clicked.connect(lambda: self.call("refresh", count=self.count)); toolbar.addWidget(self.refresh)
@@ -282,14 +325,16 @@ class WorkspacePane(QWidget):
         state = value.get("state") or {}; workspace = value.get("workspace") or {}
         current = state.get("CurrentChangeNumber", -1)
         self.overview.setText(f"{value.get('stream') or workspace.get('BranchPath') or 'Branch'}  ·  {value.get('projectFile', '')}\n{workspace.get('ClientName', '')}  ·  Current CL {current if current > 0 else 'not synced'}  ·  Last build {state.get('LastBuiltChangeNumber', 0)}  ·  Last result {state.get('LastSyncResult', 'Unknown')}")
-        color = QColor(value.get("statusPanelColor") or "")
-        self.overview.setStyleSheet(f"background-color: {color.name()}; padding: 8px;" if color.isValid() else "")
+        self.header.set_tints(value.get("statusPanelColor") or "", value.get("statusPanelDarkColor") or "")
         logo_file = Path(value.get("projectDirectory", "")) / "Build/UnrealGameSync.png"
         if logo_file.is_file():
             logo = QPixmap(str(logo_file)); self.logo.setPixmap(logo.scaled(150, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)); self.logo.setVisible(not logo.isNull())
         else: self.logo.hide()
-        message = value.get("message") or ""; self.message.setVisible(bool(message))
-        if message: self.message.setMarkdown(message)
+        message = value.get("message") or ""
+        if self.branch_message != message:
+            self.branch_message = message
+            self.message.setMarkdown(message)
+            self.message.setVisible(bool(message))
         selected_type = self.latest.currentData()
         self.latest.blockSignals(True); self.latest.clear()
         for option in value.get("latestChangeTypes") or []: self.latest.addItem(option.get("Description", option.get("Name", "")), option.get("Name"))

@@ -182,6 +182,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             return new { number = change.Number, user = change.User, client = change.Client, time = change.Time, description = change.Description, links = DescriptionLinks(change.Number, details?.Description ?? change.Description ?? ""), details, summary, investigating = events?.GetInvestigatingUsers(change.Number), bisect = c.WorkspaceState!.Current.BisectChanges.FirstOrDefault(b => b.Change == change.Number) };
         }).ToArray();
         Dictionary<Guid, ConfigObject> buildSteps = DefaultBuildSteps();
+        (string? statusPanelColor, string? statusPanelDarkColor) = ReadStatusPanelColors(config, project.ProjectIdentifier);
         return new
         {
             workspace = c.UserWorkspaceSettings,
@@ -215,8 +216,9 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             editorArgumentsPrompt = DesktopSettings.EditorArgumentsPrompt,
             editorArgumentRules = EditorRules(),
             excludeChanges = config.GetValues("Options.ExcludeChanges", Array.Empty<string>()),
-            message = config.GetValue($"{project.ProjectIdentifier}.Message", ""),
-            statusPanelColor = config.GetValue($"{project.ProjectIdentifier}.StatusPanelColor", ""),
+            message = ReadStatusPanelMessage(config, project.ProjectIdentifier),
+            statusPanelColor,
+            statusPanelDarkColor,
             buildNotifications = BuildNotifications(),
             issues = issues?.GetIssues().ToArray(),
             issueStatus = issues?.LastStatusMessage,

@@ -7,6 +7,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 from kubuntu_ugs.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from kubuntu_ugs.desktop_store import DesktopProfile, DesktopStore, schedule_due
@@ -85,6 +86,49 @@ class DesktopTests(unittest.TestCase):
             pane.table.selectRow(0)
             self.assertEqual(pane.selected_change(), 123)
             window.close()
+
+    def test_project_header_uses_theme_tints_and_clears_on_refresh(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1150, 850)
+            window.show()
+            snapshot = {"workspace": {}, "statusPanelColor": "#ABCDEF", "statusPanelDarkColor": "#123456"}
+            pane.apply_snapshot(snapshot)
+
+            for background, tint in (("#F0F0F0", "#ABCDEF"), ("#202020", "#123456")):
+                with self.subTest(background=background):
+                    palette = pane.palette()
+                    palette.setColor(QPalette.ColorRole.Window, QColor(background))
+                    pane.setAutoFillBackground(True)
+                    pane.setPalette(palette)
+                    header = pane.header.grab().toImage()
+                    self.assertEqual(header.pixelColor(0, 0), QColor(background))
+                    sampled = header.pixelColor(header.width() - 1, 0)
+                    self.assertLessEqual(max(abs(actual - expected) for actual, expected in zip(sampled.getRgb(), QColor(tint).getRgb())), 1)
+
+            pane.apply_snapshot({"workspace": {}})
+            header = pane.header.grab().toImage()
+            self.assertEqual(header.pixelColor(header.width() - 1, 0), QColor("#202020"))
+
+    def test_project_header_displays_and_clears_the_branch_message(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.show()
+            self.assertTrue(pane.message.isHidden())
+            pane.apply_snapshot({"workspace": {}, "message": "**Build available.** [Details](https://example.com/build)"})
+            self.assertTrue(pane.message.isVisible())
+            self.assertIs(pane.message.parentWidget(), pane.header)
+            self.assertEqual(pane.message.toPlainText(), "Build available. Details")
+            self.assertIn('href="https://example.com/build"', pane.message.toHtml())
+            pane.apply_snapshot({"workspace": {}, "message": "Build completed."})
+            self.assertEqual(pane.message.toPlainText(), "Build completed.")
+            pane.apply_snapshot({"workspace": {}})
+            self.assertTrue(pane.message.isHidden())
+            self.assertEqual(pane.message.toPlainText(), "")
 
     def test_history_footer_loads_one_page_and_preserves_the_changelist_position(self):
         with tempfile.TemporaryDirectory() as folder:

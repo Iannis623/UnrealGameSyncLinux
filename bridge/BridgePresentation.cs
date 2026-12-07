@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using EpicGames.Core;
@@ -10,6 +11,34 @@ namespace KubuntuUgs;
 
 internal sealed partial class BridgeSession
 {
+    internal static string? ReadStatusPanelMessage(ConfigFile config, string projectIdentifier)
+    {
+        if (ConfigUtils.TryGetProjectSetting(config, projectIdentifier, "CloudArchivesProjectOverride", out string? archiveProject)
+            && !String.IsNullOrWhiteSpace(archiveProject)
+            && ConfigUtils.TryGetProjectSetting(config, archiveProject, "Message", out string? archiveMessage)
+            && !String.IsNullOrWhiteSpace(archiveMessage))
+        {
+            return archiveMessage;
+        }
+
+        return ConfigUtils.TryGetProjectSetting(config, projectIdentifier, "Message", out string? message)
+            && !String.IsNullOrWhiteSpace(message) ? message : null;
+    }
+
+    internal static (string? Light, string? Dark) ReadStatusPanelColors(ConfigFile config, string projectIdentifier)
+    {
+        if (!ConfigUtils.TryGetProjectSetting(config, projectIdentifier, "StatusPanelColor", out string? setting))
+            return (null, null);
+
+        Color color;
+        try { color = ColorTranslator.FromHtml(setting.Trim()); }
+        catch (ArgumentException) { return (null, null); }
+        if (color.IsEmpty || color.A == 0) return (null, null);
+
+        static string ToHex(Color value) => $"#{value.R:X2}{value.G:X2}{value.B:X2}";
+        return (ToHex(color), ToHex(ApplicationTheme.InvertColorBrightness(color)));
+    }
+
     List<string> ProjectValues(string key)
     {
         List<string> values = new();
