@@ -4,6 +4,30 @@ An independent Qt desktop client for UnrealGameSync on Linux. It uses UnrealGame
 
 The desktop supports project and stream discovery, changelist history, selected-change sync, build and launch, sync filters, archives, build health, reviews, and scheduled sync. Some features require your team's metadata, build, or storage services.
 
+[Download the latest release](https://github.com/Iannis623/UnrealGameSyncLinux/releases/latest) · [Installation](#build-and-install) · [Screenshots](#screenshots)
+
+## Screenshots
+
+The app is shown with **Skyward Relay**, a fictional Unreal project with simulated Perforce history, build results, and workspace files.
+
+### Workspace and changelists
+
+Browse changelists, see build and review status, and inspect change details alongside the sync log. The project header links to stream selection, the editor, and team tools.
+
+![Skyward Relay workspace with the current Perforce changelist selected, editor build results, change details, and the sync log](docs/screenshots/workspace.png)
+
+### Sync filters
+
+Choose a project preset, set Global categories, and override individual choices for the current workspace.
+
+![Sync Filters dialog showing a Linux Editor preset and separate Global and Workspace checkboxes](docs/screenshots/sync-filters.png)
+
+### Workspace cleanup
+
+Review the suggested cleanup in a checkable folder tree. Each row shows what the cleanup will do if the item is selected.
+
+![Clean Workspace dialog with generated cache and build files selected and a local config file and notes unchecked](docs/screenshots/workspace-cleanup.png)
+
 ## Requirements
 
 - Linux x86-64. The desktop has been exercised on KDE.
