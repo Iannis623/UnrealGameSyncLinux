@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QDialog
 
-from kubuntu_ugs.discovery import PerforceBrowser
+from unrealgamesynclinux.discovery import PerforceBrowser
 
 
 APP = QApplication.instance() or QApplication([])

@@ -8,8 +8,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from kubuntu_ugs.desktop_store import DesktopProfile
-from kubuntu_ugs.native_dialogs import ArchiveDialog, BuildStepsDialog, FilterDialog, JSONDialog, ScheduleDialog, WorkspaceCleanupDialog
+from unrealgamesynclinux.desktop_store import DesktopProfile
+from unrealgamesynclinux.native_dialogs import ArchiveDialog, BuildStepsDialog, FilterDialog, JSONDialog, ScheduleDialog, WorkspaceCleanupDialog
 
 
 APP = QApplication.instance() or QApplication([])

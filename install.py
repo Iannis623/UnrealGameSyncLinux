@@ -13,7 +13,7 @@ import venv
 import platform
 import uuid
 
-from kubuntu_ugs import APP_ICON, APP_NAME, __version__
+from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
 
 
 def desktop_quote(value: str) -> str:

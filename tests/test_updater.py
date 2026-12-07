@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import zipfile
 
-from kubuntu_ugs.updater import read_manifest, stage_update
+from unrealgamesynclinux.updater import read_manifest, stage_update
 
 
 class UpdateTests(unittest.TestCase):

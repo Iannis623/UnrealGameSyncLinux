@@ -47,7 +47,7 @@ python -m pip install -e .
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
 ```
 
-After a local backend build, run `./runtime/UgsBridge --self-test`. To start the frontend from the development checkout, use `UGS_BRIDGE="$PWD/runtime/UgsBridge" python -m kubuntu_ugs`.
+After a local backend build, run `./runtime/UgsBridge --self-test`. To start the frontend from the development checkout, use `UGS_BRIDGE="$PWD/runtime/UgsBridge" python -m unrealgamesynclinux`.
 
 ## Publishing and contributions
 

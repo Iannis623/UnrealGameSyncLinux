@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from kubuntu_ugs.automation import decode_request, parse_uri
+from unrealgamesynclinux.automation import decode_request, parse_uri
 
 
 def wire_string(text):

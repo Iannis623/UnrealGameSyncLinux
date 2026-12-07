@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
-from kubuntu_ugs.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
-from kubuntu_ugs.desktop_store import DesktopProfile, DesktopStore, schedule_due
-from kubuntu_ugs.native_dialogs import WorkspaceDialog
+from unrealgamesynclinux.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
+from unrealgamesynclinux.desktop_store import DesktopProfile, DesktopStore, schedule_due
+from unrealgamesynclinux.native_dialogs import WorkspaceDialog
 
 APP = QApplication.instance() or QApplication([])
 
@@ -180,7 +180,7 @@ class DesktopTests(unittest.TestCase):
                 activate("Current CL 123")
                 self.assertEqual(call.call_args.args[0], "headerChange")
                 self.assertEqual(call.call_args.kwargs, {"change": 123})
-                with patch("kubuntu_ugs.desktop.QInputDialog.getInt", return_value=(321, True)):
+                with patch("unrealgamesynclinux.desktop.QInputDialog.getInt", return_value=(321, True)):
                     pane.sync_entered_change()
                 self.assertEqual(call.call_args.args[0], "update")
                 self.assertEqual(call.call_args.kwargs["change"], 321)
@@ -215,7 +215,7 @@ class DesktopTests(unittest.TestCase):
                     patch.object(pane, "call") as call, \
                     patch.object(pane, "reopen_workspace") as reopen, \
                     patch.object(pane, "confirm_opened_files", side_effect=[False, True]) as review, \
-                    patch("kubuntu_ugs.desktop.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                    patch("unrealgamesynclinux.desktop.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
                 pane.show_header_streams()
                 picker.assert_called_once_with("streams", "//Example/Main")
                 call.assert_called_once()

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from kubuntu_ugs.core import Profile, changes_command, load_profiles, parse_changes, save_profiles, tokens, ugs_command
+from unrealgamesynclinux.core import Profile, changes_command, load_profiles, parse_changes, save_profiles, tokens, ugs_command
 
 
 class CoreTests(unittest.TestCase):

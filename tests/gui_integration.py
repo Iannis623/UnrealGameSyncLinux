@@ -8,8 +8,8 @@ import time
 import unittest
 
 from PySide6.QtWidgets import QApplication
-from kubuntu_ugs.app import Window, apply_theme
-from kubuntu_ugs.core import Profile, save_profiles
+from unrealgamesynclinux.app import Window, apply_theme
+from unrealgamesynclinux.core import Profile, save_profiles
 
 
 APP = QApplication.instance() or QApplication([])
@@ -84,7 +84,7 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Cancelled", self.window.state.text())
 
     def test_empty_window_and_profile_editor(self):
-        from kubuntu_ugs.app import ProfileDialog
+        from unrealgamesynclinux.app import ProfileDialog
         dialog = ProfileDialog(self.profile, self.window)
         self.assertEqual(dialog.value().id, self.profile.id)
         self.assertEqual(dialog.value().scope, self.profile.scope)

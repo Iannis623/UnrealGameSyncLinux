@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 
-from kubuntu_ugs.process import Job
+from unrealgamesynclinux.process import Job
 
 
 def finish(job, timeout=8):
