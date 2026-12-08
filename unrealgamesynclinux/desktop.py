@@ -11,8 +11,9 @@ from pathlib import Path
 import re
 import shlex
 import sys
+from time import monotonic
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Slot
+from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Slot
 from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -33,6 +34,8 @@ from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, Filt
 
 INITIAL_HISTORY_LIMIT = 100
 HISTORY_PAGE_SIZE = 250
+WORKSPACE_REFRESH_INTERVAL_MS = 60_000
+WORKSPACE_REFRESH_DEBOUNCE_SECONDS = 15
 
 
 def launch_detached(argv: list[str], directory: str = ""):
@@ -122,6 +125,7 @@ class WorkspacePane(QWidget):
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
+        self.last_monitor_refresh = float("-inf")
         self.count = self.history_limit = INITIAL_HISTORY_LIMIT
         self.history_anchor: int | None = None
         self.history_load_button: QPushButton | None = None
@@ -291,6 +295,7 @@ class WorkspacePane(QWidget):
         self.client.process.setProcessEnvironment(env)
         self.finish_history_request()
         self.count = self.history_limit = INITIAL_HISTORY_LIMIT
+        self.last_monitor_refresh = monotonic()
         self.ready = False; self.needs_reopen = False; self.rows = []; self.render_rows()
         extra = {"globalDirectory": self.owner.store.options["global_directory"]} if self.owner.store.options.get("global_directory") else {}
 
@@ -300,6 +305,17 @@ class WorkspacePane(QWidget):
                 on_open()
 
         self.call("open", opened, on_error=on_error, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
+
+    def refresh_monitor(self):
+        if not self.ready or self.needs_reopen or self.client.busy or self.client.stopping:
+            return
+        if self.client.process.state() != QProcess.ProcessState.Running:
+            return
+        now = monotonic()
+        if now - self.last_monitor_refresh < WORKSPACE_REFRESH_DEBOUNCE_SECONDS:
+            return
+        self.client.request("refresh", monitorOnly=True, count=self.count)
+        self.last_monitor_refresh = now
 
     def call(self, operation: str, callback=None, *, on_error=None, **payload):
         error_handler = on_error or self.failed
@@ -1251,6 +1267,11 @@ class DesktopWindow(QMainWindow):
         tray_menu = QMenu(); tray_menu.addAction("Show", self.showNormal); tray_menu.addAction("Quit", self.quit_app); self.tray.setContextMenu(tray_menu); self.tray.activated.connect(lambda *_: self.showNormal()); self.tray.show()
         self.menu_ui()
         self.scheduler = QTimer(self); self.scheduler.setInterval(20_000); self.scheduler.timeout.connect(self.tick_schedules); self.scheduler.start()
+        self.workspace_refresh_timer = QTimer(self)
+        self.workspace_refresh_timer.setInterval(WORKSPACE_REFRESH_INTERVAL_MS)
+        self.workspace_refresh_timer.timeout.connect(self.refresh_active_workspace)
+        self.workspace_refresh_timer.start()
+        self.tabs.currentChanged.connect(self.refresh_active_workspace)
         from .automation import AutomationController
         self.automation = AutomationController(self); self.automation.configure()
         if self.store.load_error: QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Settings could not be loaded", self.store.load_error))
@@ -1505,6 +1526,18 @@ class DesktopWindow(QMainWindow):
             pane = self.open_profile(profile)
             if pane.ready and not pane.client.busy:
                 profile.schedule_last = now.date().isoformat(); self.save(); pane.update("sync", latest=True, scheduled=True)
+
+    def refresh_active_workspace(self):
+        if self.closing or not self.isVisible() or self.isMinimized():
+            return
+        pane = self.tabs.currentWidget()
+        if isinstance(pane, WorkspacePane):
+            pane.refresh_monitor()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.refresh_active_workspace()
 
     def notify(self, title, message):
         if self.store.options.get("notifications") and self.tray.isSystemTrayAvailable(): self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 8000)

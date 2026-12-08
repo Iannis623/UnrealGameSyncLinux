@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QEventLoop, QTimer, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QProcess, QTimer, Qt
 from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
@@ -181,6 +181,45 @@ class DesktopTests(unittest.TestCase):
             project_file.write_bytes(b"invalid image")
             pane.apply_snapshot(snapshot)
             self.assertEqual(pane.logo.pixmap().toImage(), fallback)
+
+    def test_workspace_auto_refresh_tracks_the_visible_tab_and_preserves_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            first = window.open_profile(DesktopProfile(name="First"), connect=False)
+            second = window.open_profile(DesktopProfile(name="Second"), connect=False)
+            window.show()
+            first.apply_snapshot({"workspace": {}})
+            second.apply_snapshot({"workspace": {}})
+            first.count = 350
+            with (
+                patch.object(first.client.process, "state", return_value=QProcess.ProcessState.Running),
+                patch.object(second.client.process, "state", return_value=QProcess.ProcessState.Running),
+                patch.object(first.client, "request") as first_request,
+                patch.object(second.client, "request") as second_request,
+                patch.object(window, "isActiveWindow", return_value=True),
+                patch("unrealgamesynclinux.desktop.monotonic", return_value=100) as clock,
+            ):
+                window.workspace_refresh_timer.timeout.emit()
+                second_request.assert_called_once_with("refresh", monitorOnly=True, count=INITIAL_HISTORY_LIMIT)
+                first_request.assert_not_called()
+                window.tabs.setCurrentWidget(first)
+                first_request.assert_called_once_with("refresh", monitorOnly=True, count=350)
+
+                QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+                self.assertEqual(first_request.call_count, 1)
+                clock.return_value = 120
+                QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+                self.assertEqual(first_request.call_count, 2)
+
+                clock.return_value = 140
+                first.client.pending["sync"] = (None, None)
+                window.workspace_refresh_timer.timeout.emit()
+                first.client.pending.clear()
+                window.hide()
+                window.workspace_refresh_timer.timeout.emit()
+                self.assertEqual(first_request.call_count, 2)
+                self.assertEqual(first.count, 350)
 
     def test_project_header_uses_theme_tints_and_clears_on_refresh(self):
         with tempfile.TemporaryDirectory() as folder:

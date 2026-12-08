@@ -48,6 +48,11 @@ internal sealed partial class BridgeSession : IAsyncDisposable
         if (operation == "p4Login") return await PerforceLoginAsync(request, cancellation);
         if (operation == "discover") return await DiscoverAsync(request, cancellation);
         if (operation == "open") { await OpenAsync(request, cancellation); return Snapshot(); }
+        if (operation == "refresh" && Flag(request, "monitorOnly"))
+        {
+            if (!needsReopen) perforce?.Refresh();
+            return null;
+        }
         if (operation == "cleanDiscard")
         {
             if (Text(request, "token") == cleanToken) ClearCleanPreview();
