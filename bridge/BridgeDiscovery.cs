@@ -8,11 +8,10 @@ internal sealed partial class BridgeSession
 {
     static async Task<object> DiscoverAsync(JsonElement request, CancellationToken cancellation)
     {
-        PerforceSettings settings = new(PerforceSettings.Default);
-        if (Text(request, "server").Length > 0) settings.ServerAndPort = Text(request, "server");
-        if (Text(request, "user").Length > 0) settings.UserName = Text(request, "user");
+        PerforceSettings settings = RequestedPerforceSettings(request);
         settings.ClientName = Text(request, "client", settings.ClientName ?? "");
         using IPerforceConnection p4 = await PerforceConnection.CreateAsync(settings, NullLogger.Instance);
+        await RequirePerforceLoginAsync(p4, cancellation);
         switch (Text(request, "kind", "clients"))
         {
             case "clients":

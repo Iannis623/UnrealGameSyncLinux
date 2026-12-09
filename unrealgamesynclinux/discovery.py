@@ -6,11 +6,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from .bridge_client import BridgeClient, default_bridge
+from .native_dialogs import perforce_password
 
 
 class PerforceBrowser(QDialog):
@@ -33,6 +34,8 @@ class PerforceBrowser(QDialog):
         self.closing_code = None
         self.results_loaded = False
         self.has_shown = False
+        self.login_error = None
+        self.login_dialog_open = False
         self.backend = BridgeClient(launcher or default_bridge(), self)
         self.backend.process.finished.connect(self._stopped)
         base = Path(directory).expanduser() if directory else None
@@ -123,6 +126,7 @@ class PerforceBrowser(QDialog):
         self.query()
 
     def connection_edited(self):
+        self.login_error = None
         self.results_loaded = False
         self.table.setRowCount(0)
         if self.initial_mode == "clients":
@@ -137,19 +141,35 @@ class PerforceBrowser(QDialog):
             self.status.setText(error.get("message", str(error)))
 
     def login(self):
-        if self.backend.busy:
+        if self.backend.busy or self.closing_code is not None or self.login_dialog_open:
             return
-        password, accepted = QInputDialog.getText(self, "Perforce login", "Perforce password:", QLineEdit.EchoMode.Password)
-        if accepted:
+        error = self.login_error or {}
+        server = error.get("server") or self.server.text().strip()
+        user = error.get("user") or self.user.text().strip()
+        self.login_dialog_open = True
+        try:
+            password = perforce_password(self, server, user)
+        finally:
+            self.login_dialog_open = False
+        if password and self.closing_code is None:
+            self.status.setText("Signing in to Perforce…")
             try:
-                self.backend.request("p4Login", server=self.server.text().strip(), user=self.user.text().strip(),
-                                     password=password, on_result=lambda _: self.query(), on_error=self.show_error)
+                self.backend.request("p4Login", server=server, user=user, password=password,
+                                     on_result=lambda _: self.query(prompt_login=False), on_error=self.show_error)
             except (ValueError, OSError, RuntimeError) as error:
                 self.status.setText(str(error))
 
-    def query(self):
+    def query_failed(self, error, prompt_login):
+        self.show_error(error)
+        if self.closing_code is None and error.get("type") == "PerforceLoginRequiredException":
+            self.login_error = error
+            if prompt_login:
+                QTimer.singleShot(0, lambda: self.login() if self.isVisible() and self.login_error is error else None)
+
+    def query(self, *, prompt_login=True):
         if self.backend.busy or self.closing_code is not None:
             return
+        self.login_error = None
         self.results_loaded = False
         self.table.setRowCount(0)
         self.update_columns()
@@ -157,7 +177,7 @@ class PerforceBrowser(QDialog):
         try:
             self.backend.request("discover", kind=self.mode, server=self.server.text().strip(), user=self.user.text().strip(),
                                  client=self.client_name if self.mode == "projects" else "", branch=self.branch,
-                                 on_result=self.loaded, on_error=self.show_error)
+                                 on_result=self.loaded, on_error=lambda error: self.query_failed(error, prompt_login))
         except (ValueError, OSError, RuntimeError) as error:
             self.status.setText(str(error))
 

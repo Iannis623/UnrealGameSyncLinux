@@ -221,6 +221,70 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(first_request.call_count, 2)
                 self.assertEqual(first.count, 350)
 
+    def test_workspace_prompts_on_auth_failure_and_reopens_the_pending_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(directory=folder), connect=False)
+            window.show()
+            opened = Mock()
+            failed = Mock()
+            auth = {"type": "PerforceLoginRequiredException", "server": "ssl:example.test:1666",
+                    "user": "fixture", "message": "Sign in to Perforce to continue."}
+            with (
+                patch.object(pane.client, "request") as request,
+                patch.object(window, "isActiveWindow", return_value=True),
+                patch("unrealgamesynclinux.desktop.perforce_password", side_effect=["", "dummy-password"]) as password,
+            ):
+                pane.connect_backend(on_open=opened, on_error=failed)
+                request.call_args.kwargs["on_error"](auth)
+                self.assertFalse(pane.sign_in.isHidden())
+                self.assertFalse(pane.sync.isEnabled())
+                APP.processEvents()
+                password.assert_called_once_with(pane, auth["server"], auth["user"])
+                failed.assert_called_once()
+                self.assertEqual(request.call_count, 1)
+
+                pane.connect_backend(on_open=opened, on_error=failed)
+                request.call_args.kwargs["on_error"](auth)
+                APP.processEvents()
+                self.assertEqual(request.call_args.args, ("p4Login",))
+                self.assertEqual(request.call_args.kwargs["password"], "dummy-password")
+                self.assertEqual(request.call_args.kwargs["user"], "fixture")
+                request.call_args.kwargs["on_result"]({})
+                self.assertEqual(request.call_args.args, ("open",))
+                self.assertNotIn("password", request.call_args.kwargs)
+                request.call_args.kwargs["on_result"]({"workspace": {}})
+                opened.assert_called_once()
+                self.assertTrue(pane.sign_in.isHidden())
+                self.assertNotIn("dummy-password", pane.log.toPlainText())
+
+    def test_expired_ticket_prompts_only_once_and_network_error_has_no_prompt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(directory=folder), connect=False)
+            window.show()
+            auth = {"message": "Sign in to Perforce to continue.", "server": "example.test", "user": "fixture"}
+            with (
+                patch.object(pane.client, "request") as request,
+                patch.object(window, "isActiveWindow", return_value=True),
+                patch("unrealgamesynclinux.desktop.perforce_password", return_value="") as password,
+            ):
+                pane.connect_backend()
+                request.call_args.kwargs["on_error"]({"type": "PerforceException", "message": "Connection refused"})
+                APP.processEvents()
+                password.assert_not_called()
+                self.assertTrue(pane.sign_in.isHidden())
+
+                pane.backend_event("loginExpired", auth)
+                APP.processEvents()
+                pane.backend_event("loginExpired", auth)
+                APP.processEvents()
+                password.assert_called_once()
+                self.assertFalse(pane.sign_in.isHidden())
+                self.assertTrue(pane.needs_reopen)
+
     def test_project_header_uses_theme_tints_and_clears_on_refresh(self):
         with tempfile.TemporaryDirectory() as folder:
             window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))

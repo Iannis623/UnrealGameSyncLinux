@@ -68,3 +68,25 @@ class PerforceBrowserTests(unittest.TestCase):
         picker.server.textEdited.emit("another.example.test")
         self.assertFalse(picker.open_button.isEnabled())
         self.assertEqual(picker.table.rowCount(), 0)
+
+    def test_stream_discovery_retries_after_sign_in(self):
+        picker = PerforceBrowser(mode="streams")
+        self.addCleanup(picker.close)
+        auth = {"type": "PerforceLoginRequiredException", "message": "Sign in to Perforce to continue.",
+                "server": "ssl:example.test:1666", "user": "fixture"}
+        with (
+            patch.object(picker.backend, "request") as request,
+            patch("unrealgamesynclinux.discovery.perforce_password", return_value="dummy-password") as password,
+        ):
+            picker.show()
+            APP.processEvents()
+            request.call_args.kwargs["on_error"](auth)
+            APP.processEvents()
+            password.assert_called_once_with(picker, auth["server"], auth["user"])
+            self.assertEqual(request.call_args.args, ("p4Login",))
+            self.assertEqual(request.call_args.kwargs["server"], auth["server"])
+            request.call_args.kwargs["on_result"]({})
+            self.assertEqual(request.call_args.args, ("discover",))
+            self.assertEqual(request.call_args.kwargs["kind"], "streams")
+            request.call_args.kwargs["on_result"]({"items": [{"name": "//Game/Main"}]})
+            self.assertEqual(picker.selected_item().text(), "//Game/Main")

@@ -29,7 +29,7 @@ from .app import apply_theme
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
 from .desktop_store import DesktopProfile, DesktopStore, schedule_due
-from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceCleanupDialog, WorkspaceDialog
+from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceCleanupDialog, WorkspaceDialog, perforce_password
 
 
 INITIAL_HISTORY_LIMIT = 100
@@ -125,6 +125,9 @@ class WorkspacePane(QWidget):
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
+        self.login_challenge = None
+        self.login_prompt_pending = False
+        self.login_dialog_open = False
         self.last_monitor_refresh = float("-inf")
         self.count = self.history_limit = INITIAL_HISTORY_LIMIT
         self.history_anchor: int | None = None
@@ -241,6 +244,9 @@ class WorkspacePane(QWidget):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status_bar.addWidget(self.status, 1)
+        self.sign_in = QPushButton("Sign in to Perforce…")
+        self.sign_in.clicked.connect(self.perforce_login)
+        status_bar.addWidget(self.sign_in)
         self.status_toggle = QToolButton()
         self.status_toggle.setText("Status details")
         self.status_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -278,8 +284,10 @@ class WorkspacePane(QWidget):
     def set_author(self): self.preference("author", self.author.text()); self.render_rows()
     def set_badge(self): self.preference("badge_filter", self.badge.text()); self.render_rows()
 
-    def connect_backend(self, *, on_error=None, on_open=None):
-        if self.client.busy: return
+    def connect_backend(self, *, on_error=None, on_open=None, prompt_login=True):
+        if self.client.busy or self.login_dialog_open or self.client.stopping: return
+        self.login_challenge = None
+        self.login_prompt_pending = False
         profile = self.profile
         env = QProcessEnvironment.systemEnvironment()
         selected = Path(profile.directory).absolute()
@@ -304,7 +312,13 @@ class WorkspacePane(QWidget):
             if on_open:
                 on_open()
 
-        self.call("open", opened, on_error=on_error, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
+        def open_failed(error):
+            if error.get("type") == "PerforceLoginRequiredException":
+                self.require_perforce_login(error, on_open=on_open, on_error=on_error, prompt=prompt_login)
+            else:
+                (on_error or self.failed)(error)
+
+        self.call("open", opened, on_error=open_failed, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
 
     def refresh_monitor(self):
         if not self.ready or self.needs_reopen or self.client.busy or self.client.stopping:
@@ -323,7 +337,7 @@ class WorkspacePane(QWidget):
             error_handler({"message": "Reconnect this project before another operation."}); return
         try:
             self.client.request(operation, on_result=callback or self.operation_result, on_error=error_handler, **payload)
-            self.set_status(f"Running: {operation}")
+            self.set_status("Signing in to Perforce…" if operation == "p4Login" else f"Running: {operation}")
         except (ValueError, OSError, RuntimeError) as error: error_handler({"message": str(error)})
 
     def failed(self, value):
@@ -344,7 +358,9 @@ class WorkspacePane(QWidget):
             if self.update_change != value.get("change", 0):
                 self.update_change = value.get("change", 0)
                 self.render_header_links()
-        elif kind in ("reopenRequired", "loginExpired"):
+        elif kind == "loginExpired":
+            self.require_perforce_login(value)
+        elif kind == "reopenRequired":
             self.finish_history_request()
             self.needs_reopen = True; self.failed(value); self.update_controls()
         elif kind in ("error", "fatal", "monitorError", "cancelled"): self.failed(value)
@@ -381,7 +397,8 @@ class WorkspacePane(QWidget):
                 self.owner.notify(self.profile.name + " · " + notification["type"], notification["message"])
                 self.notified_builds[notification["type"]] = notification["change"]
         self.owner.update_issue_alerts(self, value.get("issueAlerts") or [])
-        self.set_status(f"Perforce: {value.get('perforceStatus', '')}  |  Metadata: {value.get('metadataStatus', '')}")
+        if self.login_challenge is None:
+            self.set_status(f"Perforce: {value.get('perforceStatus', '')}  |  Metadata: {value.get('metadataStatus', '')}")
         self.owner.update_tab_label(self); self.update_controls()
 
     def activate_header_link(self, key: str):
@@ -797,7 +814,11 @@ class WorkspacePane(QWidget):
         idle = not self.client.busy; enabled = self.ready and not self.needs_reopen and idle
         if idle:
             self.update_change = None
+            if self.login_prompt_pending:
+                QTimer.singleShot(0, self.maybe_prompt_perforce_login)
         self.reopen.setEnabled(idle)
+        self.sign_in.setVisible(self.login_challenge is not None)
+        self.sign_in.setEnabled(idle)
         for widget in (self.sync, self.refresh, self.run, self.options_button, self.build_after, self.run_after, self.ide_after, self.binary): widget.setEnabled(enabled)
         self.cancel.setEnabled(not idle)
         self.update_history_button()
@@ -832,6 +853,10 @@ class WorkspacePane(QWidget):
         self.update_change = None
         result = value.get("result")
         self.set_status(value.get("message") or str(result))
+        if result == "FailedToSyncLoginExpired":
+            if self.login_challenge is None:
+                self.connect_backend()
+            return
         if result in ("FilesToDelete", "FilesToClobber"):
             key = "deleteFiles" if result == "FilesToDelete" else "clobberFiles"
             entries = [{"id": path, "path": path, "action": "Delete" if key == "deleteFiles" else "Overwrite", "selected": bool(selected)} for path, selected in (value.get(key) or {}).items()]
@@ -957,10 +982,42 @@ class WorkspacePane(QWidget):
         try: self.client.request("configure", on_result=saved, on_error=failed, binariesEnabled=value)
         except (ValueError, OSError, RuntimeError) as error: failed({"message": str(error)})
 
+    def require_perforce_login(self, error, *, on_open=None, on_error=None, prompt=True):
+        if self.login_challenge is not None or self.client.stopping:
+            return
+        self.login_challenge = (error, on_open, on_error)
+        self.login_prompt_pending = prompt
+        self.needs_reopen = True
+        self.finish_history_request()
+        self.failed(error)
+        self.update_controls()
+
+    def maybe_prompt_perforce_login(self):
+        if (self.login_prompt_pending and not self.owner.closing and self.owner.isVisible() and self.owner.isActiveWindow()
+                and self.owner.tabs.currentWidget() is self and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None):
+            self.perforce_login()
+
     def perforce_login(self):
-        if self.client.busy: return
-        password, accepted = QInputDialog.getText(self, "Perforce login", f"Password for {self.profile.user or 'P4USER'} at {self.profile.server or 'P4PORT'}", QLineEdit.EchoMode.Password)
-        if accepted: self.call("p4Login", lambda _: self.connect_backend(), server=self.profile.server, user=self.profile.user, password=password)
+        if self.client.busy or self.client.stopping or self.login_dialog_open:
+            return
+        self.login_prompt_pending = False
+        error, on_open, on_error = self.login_challenge or ({}, None, None)
+        workspace = (self.snapshot.get("workspace") or {}) if self.ready else {}
+        server = error.get("server") or self.profile.server or workspace.get("ServerAndPort", "")
+        user = error.get("user") or self.profile.user or workspace.get("UserName", "")
+        self.login_dialog_open = True
+        try:
+            password = perforce_password(self, server, user)
+        finally:
+            self.login_dialog_open = False
+        if password and not self.client.stopping:
+            self.call("p4Login", lambda _: self.connect_backend(on_error=on_error, on_open=on_open, prompt_login=False),
+                      server=server, user=user, password=password)
+        elif on_error and not self.client.stopping:
+            self.login_challenge = None
+            on_error({"message": "Perforce sign-in cancelled. Reconnect to try again."})
+            self.update_controls()
 
     def edit_filters(self):
         dialog = FilterDialog(self.snapshot, self)
@@ -1524,7 +1581,7 @@ class DesktopWindow(QMainWindow):
         for profile in self.store.profiles:
             if not schedule_due(profile, now): continue
             pane = self.open_profile(profile)
-            if pane.ready and not pane.client.busy:
+            if pane.ready and not pane.needs_reopen and not pane.client.busy:
                 profile.schedule_last = now.date().isoformat(); self.save(); pane.update("sync", latest=True, scheduled=True)
 
     def refresh_active_workspace(self):
@@ -1533,6 +1590,8 @@ class DesktopWindow(QMainWindow):
         pane = self.tabs.currentWidget()
         if isinstance(pane, WorkspacePane):
             pane.refresh_monitor()
+            if pane.login_prompt_pending:
+                QTimer.singleShot(0, pane.maybe_prompt_perforce_login)
 
     def changeEvent(self, event):
         super().changeEvent(event)

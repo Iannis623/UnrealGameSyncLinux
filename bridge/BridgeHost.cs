@@ -58,6 +58,7 @@ internal static class BridgeHost
                     Emit("result", result ?? new { }, ActiveId);
                 }
                 catch (OperationCanceledException) { Emit("cancelled", new { message = "Operation cancelled; files already changed remain changed." }, ActiveId); }
+                catch (PerforceLoginRequiredException error) { Emit("error", new { message = error.Message, type = nameof(PerforceLoginRequiredException), server = error.Server, user = error.User }, ActiveId); }
                 catch (Exception error) { Emit("error", new { message = error.Message, type = error.GetType().Name }, ActiveId); }
                 finally { lock (CancellationLock) ActiveCancellation = null; ActiveId = null; }
             }

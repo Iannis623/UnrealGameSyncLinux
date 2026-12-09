@@ -17,12 +17,27 @@ from typing import Any
 from PySide6.QtCore import QSignalBlocker, Qt, QTime
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
     QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .desktop_store import DesktopProfile
+
+
+def perforce_password(parent, server, user):
+    dialog = QInputDialog(parent)
+    dialog.setWindowTitle("Sign in to Perforce")
+    dialog.setLabelText(f"Enter the Perforce password for {user or 'the default user'} at {server or 'the default server'}.")
+    dialog.setTextEchoMode(QLineEdit.EchoMode.Password)
+    dialog.setOkButtonText("Sign in")
+    try:
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return dialog.textValue()
+        return ""
+    finally:
+        dialog.setTextValue("")
+        dialog.deleteLater()
 
 
 FILTER_BOOLEAN_FIELDS = ("AllProjects", "LocalProjects", "AllProjectsInSln", "UprojectSpecificSln")

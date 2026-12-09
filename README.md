@@ -67,7 +67,7 @@ If you are upgrading from v1.1.4 or earlier, install the current release manuall
 ## Open your project
 
 1. Choose **Project → Open project / workspace**. Select a local Unreal project or browse a Perforce workspace.
-2. Provide your own Perforce settings if they are not already configured. Keep passwords and login tickets in Perforce's login flow.
+2. Provide your Perforce server and user if they are not already configured. When a ticket is missing or expired, sign in with the password prompt. UnrealGameSyncLinux reconnects after sign-in and Perforce manages the ticket. For SSO, use **Project → Perforce SSO / terminal login…**, then **Open / reconnect**.
 3. If your team has a metadata API or Horde endpoint, enter its base URL in the workspace settings. Perforce history works independently of these optional services.
 4. Scroll to the bottom of the changelist list and choose **Show more…** to fetch older history. **Options → Sync filters** lets you toggle Global and Workspace categories. Project presets are read from your connected project.
 5. Configure Linux equivalents for optional IDE, editor, SDK, and custom-tool workflows. Review workspace cleanup candidates before selecting anything to delete.

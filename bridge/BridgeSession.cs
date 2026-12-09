@@ -124,33 +124,36 @@ internal sealed partial class BridgeSession : IAsyncDisposable
         provider = services.BuildServiceProvider();
         using (IDisposable globalLease = new SettingsLocks(ownsWorkspaceLease ? Array.Empty<string>() : new[] { Path.Combine(globalDirectory, "kubuntu-settings.lock") })) globals = ReadDesktopSettings(new DirectoryReference(globalDirectory));
         UserSelectedProjectSettings selected;
-        PerforceSettings baseSettings = new(PerforceSettings.Default);
+        PerforceSettings baseSettings = RequestedPerforceSettings(request);
         baseSettings.PreferNativeClient = globals.Global.Perforce.UseNativeClient ?? PerforceSyncOptions.DefaultUseNativeLibrary;
-        if (Text(request, "server").Length > 0) baseSettings.ServerAndPort = Text(request, "server");
-        if (Text(request, "user").Length > 0) baseSettings.UserName = Text(request, "user");
-        if (Text(request, "client").Length > 0) baseSettings.ClientName = Text(request, "client");
         if (Text(request, "clientProject").Length > 0)
         {
             selected = new(baseSettings.ServerAndPort, baseSettings.UserName, UserSelectedProjectType.Client, Text(request, "clientProject"), null);
         }
         else if (File.Exists(selectedPath))
         {
-            selected = new(Text(request, "server"), Text(request, "user"), UserSelectedProjectType.Local, null, selectedPath);
-            if (Text(request, "client").Length > 0)
-            {
-                using IPerforceConnection explicitClient = await PerforceConnection.CreateAsync(baseSettings, Log);
-                List<WhereRecord> mappings = await explicitClient.WhereAsync(selectedPath, CancellationToken.None).Where(mapping => !mapping.Unmap).ToListAsync();
-                WhereRecord mapping = mappings.Single();
-                selected = new(baseSettings.ServerAndPort, baseSettings.UserName, UserSelectedProjectType.Client, mapping.ClientFile, mapping.Path);
-            }
+            selected = new(baseSettings.ServerAndPort, baseSettings.UserName, UserSelectedProjectType.Local, null, selectedPath);
         }
         else
         {
             UserWorkspaceSettings saved = UserSettingsUtils.ReadRequiredUserWorkspaceSettings();
             string clientPath = Text(request, "client").Length > 0 ? $"//{Text(request, "client")}{saved.BranchPath}{saved.ProjectPath}" : saved.ClientProjectPath;
-            selected = new(Text(request, "server", saved.ServerAndPort ?? ""), Text(request, "user", saved.UserName ?? ""), UserSelectedProjectType.Client, clientPath, null);
+            selected = new(Text(request, "server"), Text(request, "user"), UserSelectedProjectType.Client, clientPath, null);
+            if (String.IsNullOrEmpty(selected.ServerAndPort)) selected.ServerAndPort = saved.ServerAndPort;
+            if (String.IsNullOrEmpty(selected.UserName)) selected.UserName = saved.UserName;
         }
-        opened = await OpenProjectInfo.CreateAsync(baseSettings, selected, DesktopSettings, false, provider.GetRequiredService<ILogger<OpenProjectInfo>>(), cancellation);
+        PerforceSettings effectiveSettings = Utility.OverridePerforceSettings(baseSettings, selected.ServerAndPort, selected.UserName);
+        using (IPerforceConnection projectConnection = await PerforceConnection.CreateAsync(effectiveSettings, Log))
+        {
+            await RequirePerforceLoginAsync(projectConnection, cancellation);
+            if (selected.Type == UserSelectedProjectType.Local && Text(request, "client").Length > 0)
+            {
+                List<WhereRecord> mappings = await projectConnection.WhereAsync(selectedPath, cancellation).Where(mapping => !mapping.Unmap).ToListAsync();
+                WhereRecord mapping = mappings.Single();
+                selected = new(effectiveSettings.ServerAndPort, effectiveSettings.UserName, UserSelectedProjectType.Client, mapping.ClientFile, mapping.Path);
+            }
+            opened = await OpenProjectInfo.CreateAsync(projectConnection, selected, DesktopSettings, false, provider.GetRequiredService<ILogger<OpenProjectInfo>>(), cancellation);
+        }
         IPerforceConnection p4 = await PerforceConnection.CreateAsync(opened.PerforceSettings, Log);
         context = new DomainContext(opened, p4, globals);
         ProjectInfo project = Context.ProjectInfo!;
@@ -177,7 +180,14 @@ internal sealed partial class BridgeSession : IAsyncDisposable
         perforce.OnUpdateMetadata += PublishSnapshot;
         perforce.OnStreamChange += () => { needsReopen = true; BridgeHost.Emit("reopenRequired", new { message = "The workspace stream changed. Reopen this workspace before another operation." }); };
         perforce.OnStreamViewChange += () => { needsReopen = true; BridgeHost.Emit("reopenRequired", new { message = "The stream view changed. Reopen this workspace." }); };
-        perforce.OnLoginExpired += () => BridgeHost.Emit("loginExpired", new { message = "Perforce login expired." });
+        PerforceMonitor monitor = perforce;
+        Task? loginCheck = null;
+        IPerforceSettings monitorSettings = p4.Settings;
+        monitor.OnLoginExpired += () =>
+        {
+            if (perforce == monitor && (loginCheck == null || loginCheck.IsCompleted))
+                loginCheck = CheckMonitorLoginAsync(monitor, monitorSettings);
+        };
         events.OnUpdatesReady += () => { events.ApplyUpdates(); PublishSnapshot(); };
         events.Start();
         perforce.IsActive = true;
