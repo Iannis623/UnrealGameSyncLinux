@@ -398,6 +398,37 @@ class DesktopTests(unittest.TestCase):
                     pane.client.pending.clear()
                     pane.update_controls()
 
+    def test_update_progress_shows_the_result_after_the_last_progress_message(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            snapshot = {"workspace": {}}
+            pane.apply_snapshot(snapshot)
+
+            with patch.object(pane.client, "request") as request:
+                for result, label in (("Success", "Succeeded"), ("Canceled", "Cancelled"),
+                                      ("FailedToCompile", "Failed")):
+                    with self.subTest(result=result):
+                        pane.update("projectFiles")
+                        self.assertEqual(pane.progress.text(), "Starting…")
+                        self.assertEqual(request.call_args.args, ("update",))
+                        completed = request.call_args.kwargs["on_result"]
+                        pane.backend_event("progress", {"change": 0, "fraction": 0.8, "text": "Writing Query Target Info"})
+                        self.assertEqual(pane.progress.text(), "Writing Query Target Info")
+                        completed({"result": result})
+                        self.assertEqual(request.call_args.args, ("snapshot",))
+                        request.call_args.kwargs["on_result"](snapshot)
+                        self.assertEqual(pane.progress.text(), label)
+                        if result == "Success":
+                            self.assertEqual(pane.progress.value(), pane.progress.maximum())
+
+                pane.update("projectFiles")
+                pane.backend_event("progress", {"change": 0, "fraction": 0.8, "text": "Writing Query Target Info"})
+                request.call_args.kwargs["on_error"]({"message": "Workspace backend exited."})
+                self.assertEqual(pane.progress.text(), "Failed")
+                self.assertIn("Workspace backend exited.", pane.log.toPlainText())
+
     def test_stream_picker_routes_the_choice_and_reviews_opened_files_before_switch(self):
         with tempfile.TemporaryDirectory() as folder:
             window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))

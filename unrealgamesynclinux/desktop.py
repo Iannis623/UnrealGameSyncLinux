@@ -847,11 +847,30 @@ class WorkspacePane(QWidget):
             payload["visibleChanges"] = self.visible_change_numbers()
         if not scheduled and mode in ("rebuild", "single", "content"):
             if QMessageBox.question(self, "Update workspace", f"Run {mode} for CL {number} in this workspace?") != QMessageBox.StandardButton.Yes: return
-        self.call("update", self.update_result, **payload)
+        self.run_update(**payload)
+
+    def run_update(self, **payload):
+        self.progress.setValue(self.progress.minimum())
+        self.progress.setFormat("Starting…")
+        self.call("update", self.update_result, on_error=self.update_failed, **payload)
+
+    def update_failed(self, error):
+        self.update_change = None
+        self.progress.setFormat("Failed")
+        self.failed(error)
 
     def update_result(self, value):
         self.update_change = None
         result = value.get("result")
+        if result == "Success":
+            self.progress.setValue(self.progress.maximum())
+        self.progress.setFormat({
+            "Success": "Succeeded",
+            "Canceled": "Cancelled",
+            "FilesToDelete": "Review required",
+            "FilesToClobber": "Review required",
+            "FailedToSyncLoginExpired": "Sign in required",
+        }.get(result, "Failed"))
         self.set_status(value.get("message") or str(result))
         if result == "FailedToSyncLoginExpired":
             if self.login_challenge is None:
@@ -862,7 +881,9 @@ class WorkspacePane(QWidget):
             entries = [{"id": path, "path": path, "action": "Delete" if key == "deleteFiles" else "Overwrite", "selected": bool(selected)} for path, selected in (value.get(key) or {}).items()]
             dialog = ChoicesDialog("Review changed files", entries, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                self.call("update", self.update_result, mode="sync", retry=True, conflictToken=value["conflictToken"], **{key: dialog.selected_ids()})
+                self.run_update(mode="sync", retry=True, conflictToken=value["conflictToken"], **{key: dialog.selected_ids()})
+            else:
+                self.progress.setFormat("Cancelled")
             return
         if value.get("launch"): self.start_launch_plan(value["launch"])
         if value.get("openIde"): self.open_ide()
@@ -1291,7 +1312,7 @@ class WorkspacePane(QWidget):
     def sync_bisect(self):
         _, _, candidates = self.bisect_range()
         if not candidates: self.failed({"message": "No included bisect candidates remain between the pass/fail bounds."}); return
-        self.call("update", self.update_result, mode="sync", change=candidates[len(candidates) // 2], generateProjectFiles=self.profile.generate_project_files, build=self.profile.build_after)
+        self.run_update(mode="sync", change=candidates[len(candidates) // 2], generateProjectFiles=self.profile.generate_project_files, build=self.profile.build_after)
 
     def log_text(self, text):
         self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(text)
