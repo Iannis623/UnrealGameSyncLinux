@@ -1,11 +1,20 @@
 using System.Text.Json;
 using EpicGames.Core;
+using EpicGames.Perforce;
+using Microsoft.Extensions.Logging;
 using UnrealGameSync;
 
 namespace KubuntuUgs;
 
 internal static class BridgeTests
 {
+    sealed class FixtureArchive(string key) : IArchive
+    {
+        public string Key { get; } = key;
+        public bool? RemoveOldBinaries => null;
+        public Task<bool> DownloadAsync(IPerforceConnection perforce, DirectoryReference localRootPath, FileReference manifestFileName, ILogger logger, ProgressValue progress, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     internal static int Run()
     {
         int count = 0;
@@ -87,6 +96,17 @@ internal static class BridgeTests
         var preferred = BridgeSession.ChannelsByPreference(new[] { a, b }, new[] { new ArchiveSettings(true, "Editor", new[] { "B", "A" }) });
         Check(preferred.Count == 1 && preferred[0].Name == "B", "archive preference order selects one per type");
         Check(BridgeSession.ChannelsByPreference(new[] { a }, new[] { new ArchiveSettings(true, "Editor", Array.Empty<string>()) }).Single() == a, "empty archive preference falls back to available channel");
+        IArchive published = new FixtureArchive("archive-100");
+        a.ChangeNumberToArchive.Add(100, published);
+        List<int> history = [100, 101, 102, 103];
+        static bool ContentOnly(int number) => number is 101 or 103;
+        Check(BridgeSession.FindArchiveForChange(a, 101, history, ContentOnly) == published, "content change can use compatible earlier binaries");
+        Check(BridgeSession.FindArchiveForChange(a, 103, history, ContentOnly) == null, "a newer code change breaks binary compatibility");
+        Check(BridgeSession.FindArchiveForChange(b, 101, history, ContentOnly) == null, "an archive channel with no revisions has no compatible builds");
+        Check(BridgeSession.NeedsEarlierSyncApproval(101, 103, -1, -1), "sync before the latest submission needs approval");
+        Check(!BridgeSession.NeedsEarlierSyncApproval(101, 103, 101, 103), "approval applies to the reviewed sync target and submission");
+        Check(BridgeSession.NeedsEarlierSyncApproval(101, 104, 101, 103), "a new submission invalidates approval");
+        Check(BridgeSession.NeedsEarlierSyncApproval(100, 103, 101, 103), "a different sync target invalidates approval");
         IssueData issue = new() { Owner = null!, Notify = true, CreatedAt = DateTime.UtcNow.AddMinutes(-30), RetrievedAt = DateTime.UtcNow };
         Check(BridgeSession.CalculateIssueAlert(issue, "tester", true, 5, 5, 20) == (IssueAlertReason.Normal | IssueAlertReason.UnassignedTimer | IssueAlertReason.UnresolvedTimer), "unassigned issue timer rules");
         issue.Owner = "Tester";

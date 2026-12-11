@@ -26,9 +26,11 @@ internal sealed partial class BridgeSession : IAsyncDisposable
     string directory = "";
     string configuration = "DebugGame";
     bool useBinaries;
+    string[] archiveChannelNames = Array.Empty<string>();
     JsonElement pendingRequest;
     string[] editorArguments = Array.Empty<string>();
     List<BaseArchiveChannel> channels = new();
+    IReadOnlyList<IArchiveChannel>? monitoredChannels;
     WorkspaceUpdateContext? pendingUpdate;
     string pendingToken = "";
     FileStream? workspaceLease;
@@ -106,6 +108,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
         needsReopen = false;
         configuration = Text(request, "configuration", "DebugGame");
         useBinaries = Flag(request, "binariesEnabled");
+        archiveChannelNames = Strings(request, "archiveChannels");
         if (!Enum.TryParse(configuration, out BuildConfig _)) throw new InvalidOperationException("Unsupported editor build configuration.");
         editorArguments = Strings(request, "editorArguments");
         string globalDirectory = Text(request, "globalDirectory", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "UnrealGameSync"));
@@ -200,14 +203,23 @@ internal sealed partial class BridgeSession : IAsyncDisposable
     {
         DomainContext c = Context;
         events?.ApplyUpdates();
-        if (perforce != null && perforce.AvailableArchiveChannels.Count > 0) channels = perforce.AvailableArchiveChannels.OfType<BaseArchiveChannel>().ToList();
+        if (perforce?.AvailableArchiveChannels is { } available && !ReferenceEquals(monitoredChannels, available))
+        {
+            monitoredChannels = available;
+            channels = available.OfType<BaseArchiveChannel>().ToList();
+        }
         ConfigFile config = perforce?.LatestProjectConfigFile ?? c.ProjectConfig!;
         ProjectInfo project = c.ProjectInfo!;
-        var changes = (perforce?.GetChanges() ?? new()).Select(change =>
+        List<ChangesRecord> records = perforce?.GetChanges() ?? new();
+        string? archivesUnavailable = ArchivesUnavailableReason();
+        List<BaseArchiveChannel> selected = useBinaries && archivesUnavailable == null && ArchiveChangeOverride().Length == 0 ? SelectedChannels() : new();
+        List<int> history = selected.Count == 0 ? new() : records.Select(change => change.Number).Order().ToList();
+        var changes = records.Select(change =>
         {
             perforce!.TryGetChangeDetails(change.Number, out PerforceChangeDetails? details);
             EventSummary? summary = events?.GetSummaryForChange(change.Number);
-            return new { number = change.Number, user = change.User, client = change.Client, time = change.Time, description = change.Description, links = DescriptionLinks(change.Number, details?.Description ?? change.Description ?? ""), details, summary, investigating = events?.GetInvestigatingUsers(change.Number), bisect = c.WorkspaceState!.Current.BisectChanges.FirstOrDefault(b => b.Change == change.Number) };
+            string? missingArchive = selected.FirstOrDefault(channel => ArchiveForChange(channel, change.Number, history) == null)?.Name;
+            return new { number = change.Number, user = change.User, client = change.Client, time = change.Time, description = change.Description, links = DescriptionLinks(change.Number, details?.Description ?? change.Description ?? ""), details, summary, missingArchive, investigating = events?.GetInvestigatingUsers(change.Number), bisect = c.WorkspaceState!.Current.BisectChanges.FirstOrDefault(b => b.Change == change.Number) };
         }).ToArray();
         Dictionary<Guid, ConfigObject> buildSteps = DefaultBuildSteps();
         BuildStep[] orderedSteps = buildSteps.Values.Select(step => new BuildStep(step)).OrderBy(step => step.OrderIndex == -1 ? 10000 : step.OrderIndex).ToArray();
@@ -240,6 +252,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
             perforceStatus = perforce?.LastStatusMessage,
             metadataStatus = events?.LastStatusMessage,
             archives = ArchiveDtos(),
+            archivesUnavailable,
             apiUrl = effectiveApi,
             editorArguments,
             editorArgumentsPrompt = DesktopSettings.EditorArgumentsPrompt,
@@ -281,7 +294,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
     }
 
     string[] ReadFilter() => SyncFilterUtils.ReadSyncFilter(Context.UserWorkspaceSettings!, Context.UserProjectSettings!, globals!, perforce?.LatestProjectConfigFile ?? Context.ProjectConfig!, Context.ProjectInfo!.ProjectIdentifier);
-    bool UsingEditorArchive() => useBinaries && !Context.UserProjectSettings.ArchivesDeactivated && SelectedChannels().Any(channel => channel.Type == IArchiveChannel.EditorArchiveType);
+    bool UsingEditorArchive() => useBinaries && ArchivesUnavailableReason() == null && SelectedChannels().Any(channel => channel.Type == IArchiveChannel.EditorArchiveType && channel.HasAny());
     BuildConfig EffectiveBuildConfig() => UsingEditorArchive() ? BuildConfig.Development : Enum.Parse<BuildConfig>(configuration);
     static string Text(JsonElement element, string key, string fallback = "") => element.TryGetProperty(key, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? fallback : fallback;
     static int Int(JsonElement element, string key, int fallback = 0) => element.TryGetProperty(key, out JsonElement value) && value.TryGetInt32(out int number) ? number : fallback;
@@ -302,7 +315,7 @@ internal sealed partial class BridgeSession : IAsyncDisposable
         loggerFactory?.Dispose(); loggerFactory = null;
         serilog?.Dispose(); serilog = null;
         workspaceLease?.Dispose(); workspaceLease = null;
-        channels.Clear(); pendingUpdate = null; pendingToken = "";
+        channels.Clear(); monitoredChannels = null; pendingUpdate = null; pendingToken = "";
     }
     public ValueTask DisposeAsync() => DisposeContextAsync();
 }

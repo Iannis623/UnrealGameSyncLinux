@@ -9,13 +9,16 @@ import unittest
 from datetime import datetime
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QEvent, QEventLoop, QProcess, QTimer, Qt
-from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QProcess, QTimer, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QIcon, QPalette, QPixmap
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
+from unrealgamesynclinux.badges import BADGES_ROLE, COLORS, DIM_BADGES_ROLE
 from unrealgamesynclinux.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from unrealgamesynclinux.desktop_store import DesktopProfile, DesktopStore, schedule_due
 from unrealgamesynclinux.native_dialogs import WorkspaceDialog
+from unrealgamesynclinux.solutions import generated_solutions
 
 APP = QApplication.instance() or QApplication([])
 
@@ -68,6 +71,7 @@ class DesktopTests(unittest.TestCase):
                 patch.dict(os.environ, {"UGS_INSTALL_ENGINE": str(engine), "UGS_INSTALL_PREFIX": str(prefix),
                                         "UGS_INSTALL_DOTNET": "", "UGS_INSTALL_PIP_BOOTSTRAP": "",
                                         "XDG_CACHE_HOME": str(root)}),
+                patch("unrealgamesynclinux.desktop.__version__", "1.1.9"),
                 patch("unrealgamesynclinux.updater.read_github_release", return_value=manifest),
                 patch("unrealgamesynclinux.updater.stage_update", return_value=staged) as download,
                 patch.object(QMessageBox, "exec", choose_install),
@@ -141,20 +145,207 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(expanded_command('code "{root}" --goto "{project}"', {"rootDirectory": "/path with space", "projectFile": "/p/Game.uproject"}), ["code", "/path with space", "--goto", "/p/Game.uproject"])
         self.assertEqual(expanded_command('tool {arguments}', {}, extra_arguments='--name "a b" --literal "$(not-a-shell)"'), ["tool", "--name", "a b", "--literal", "$(not-a-shell)"])
 
+    def test_solution_discovery_uses_generated_metadata_and_project_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project = root / "Project Folder" / "Game.Editor.uproject"
+            project.parent.mkdir()
+            intermediate = root / "Engine/Intermediate/ProjectFiles"
+            intermediate.mkdir(parents=True)
+            marker = intermediate / "PrimaryProjectPath.txt"
+            primary = intermediate / "Generated.Editor.sln"
+            fallback = project.with_suffix(".slnx")
+            workspace = root / "UE5.code-workspace"
+            for path in (primary, fallback, workspace):
+                path.touch()
+            snapshot = {"rootDirectory": str(root), "projectFile": str(project)}
+            marker.write_text(str(primary.with_suffix("")), encoding="utf-8-sig")
+            self.assertEqual(generated_solutions(snapshot), [primary, fallback, workspace])
+            marker.write_text("C:/Old Workspace/Game", encoding="utf-8")
+            self.assertEqual(generated_solutions(snapshot), [fallback, workspace, primary])
+
+    def test_solution_picker_launches_chosen_file_and_auto_open_uses_primary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = DesktopStore(root / "desktop.json")
+            store.options["ide"] = "rider {solution}"
+            window = DesktopWindow(store)
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            pane.apply_snapshot({"workspace": {}, "rootDirectory": str(root)})
+            primary = root / "UE5.sln"
+            chosen = root / "Game with spaces.slnx"
+            primary.touch()
+            chosen.touch()
+            with patch.object(QInputDialog, "getItem", return_value=(chosen.name, True)) as picker, \
+                    patch("unrealgamesynclinux.desktop.launch_detached") as launch:
+                pane.open_solution()
+                self.assertEqual(picker.call_args.args[3], [primary.name, chosen.name])
+                launch.assert_called_once_with(["rider", str(chosen)], str(root))
+                picker.reset_mock()
+                launch.reset_mock()
+                pane.open_ide(automatic=True)
+                picker.assert_not_called()
+                launch.assert_called_once_with(["rider", str(primary)], str(root))
+                launch.reset_mock()
+                picker.return_value = (chosen.name, False)
+                pane.open_solution()
+                launch.assert_not_called()
+                store.options["ide"] = "code {root}"
+                pane.open_ide()
+                launch.assert_called_once_with(["code", str(root)], str(root))
+                picker.return_value = (chosen.name, True)
+                with patch.object(QDesktopServices, "openUrl", return_value=True) as open_url:
+                    pane.open_solution()
+                    self.assertEqual(open_url.call_args.args[0].toLocalFile(), str(chosen))
+
+            primary.unlink()
+            chosen.unlink()
+            with patch.object(QMessageBox, "information") as info:
+                pane.open_solution()
+                self.assertIn("Generate project files", info.call_args.args[2])
+
+    def test_changelist_badges_render_result_colors_on_selected_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = DesktopStore(Path(folder) / "desktop.json")
+            window = DesktopWindow(store)
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1440, 800)
+            window.show()
+            pane.apply_snapshot({
+                "workspace": {},
+                "changes": [{
+                    "number": 123,
+                    "details": {"ContainsCode": True, "ContainsContent": True, "ContainsUEFN": True},
+                    "summary": {"Badges": [
+                        {"BuildType": "Editor:Win", "BadgeName": "Editor", "BadgeLabel": "Win", "Result": "Success"},
+                        {"BuildType": "Cook", "Result": "Failure"},
+                        {"BuildType": "Test", "Result": "Warning"},
+                    ]},
+                }],
+            })
+            pane.table.selectRow(0)
+            APP.processEvents()
+            kind, cis = (pane.table.item(0, column) for column in (0, 5))
+            self.assertEqual(list(kind.data(BADGES_ROLE)), [("Code", "code", None), ("Content", "content", None), ("UEFN", "uefn", None)])
+            self.assertEqual(list(cis.data(BADGES_ROLE)), [("Win", "success", None), ("Cook", "failure", None), ("Test", "warning", None)])
+            self.assertEqual(cis.toolTip(), "Editor:Win: Success\nCook: Failure\nTest: Warning")
+            self.assertEqual(pane.selected_change(), 123)
+            viewport = pane.table.viewport().grab()
+            palette_index = int(pane.table.palette().color(QPalette.ColorRole.Base).lightnessF() >= 0.5)
+            for item in (kind, cis):
+                pixels = viewport.copy(pane.table.visualItemRect(item)).toImage()
+                colors = {pixels.pixelColor(x, y).name() for x in range(pixels.width()) for y in range(pixels.height())}
+                for _, category, _ in item.data(BADGES_ROLE):
+                    self.assertIn(COLORS[category][palette_index], colors)
+
+    def test_build_badge_click_opens_its_report_without_syncing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1440, 800)
+            window.show()
+            pane.apply_snapshot({
+                "workspace": {},
+                "changes": [{
+                    "number": 123,
+                    "details": {"ContainsCode": True},
+                    "summary": {"Badges": [
+                        {"BuildType": "Win", "Result": "Success", "Url": "https://ci.example.com/win/123"},
+                        {"BuildType": "Linux", "Result": "Failure", "Url": "https://ci.example.com/linux/123"},
+                        {"BuildType": "Cook", "Result": "Skipped", "Url": "file:///tmp/report.html"},
+                    ]},
+                }],
+            })
+            APP.processEvents()
+            viewport = pane.table.viewport()
+            build_cell = pane.table.visualItemRect(pane.table.item(0, 5))
+            type_cell = pane.table.visualItemRect(pane.table.item(0, 0))
+            metrics = QFontMetrics(pane.table.font())
+            first = QPoint(build_cell.left() + 10, build_cell.center().y())
+            second = first + QPoint(metrics.horizontalAdvance("Win") + 16, 0)
+            third = second + QPoint(metrics.horizontalAdvance("Linux") + 16, 0)
+            type_badge = QPoint(type_cell.left() + 10, type_cell.center().y())
+            left = Qt.MouseButton.LeftButton
+
+            with patch.object(QDesktopServices, "openUrl") as open_url, patch.object(pane, "update") as sync:
+                QTest.mouseMove(viewport, second)
+                self.assertEqual(viewport.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+                QTest.mouseClick(viewport, left, pos=second)
+                open_url.assert_called_once_with(QUrl("https://ci.example.com/linux/123"))
+                self.assertEqual(pane.selected_change(), 123)
+                QTest.mouseDClick(viewport, left, pos=second)
+                sync.assert_not_called()
+                open_url.reset_mock()
+                QTest.mouseClick(viewport, left, pos=third)
+                QTest.mousePress(viewport, left, pos=first)
+                QTest.mouseMove(viewport, second)
+                QTest.mouseRelease(viewport, left, pos=second)
+                QTest.mouseMove(viewport, type_badge)
+                self.assertEqual(viewport.cursor().shape(), Qt.CursorShape.ArrowCursor)
+                QTest.mouseClick(viewport, left, pos=type_badge)
+                open_url.assert_not_called()
+
     def test_window_tabs_and_authoritative_state_rendering(self):
         with tempfile.TemporaryDirectory() as folder:
             store = DesktopStore(Path(folder) / "desktop.json")
             window = DesktopWindow(store)
             profile = DesktopProfile(name="Fixture")
             pane = window.open_profile(profile, connect=False)
-            pane.apply_snapshot({"workspace": {"ClientName": "fixture"}, "state": {"CurrentChangeNumber": 123, "LastBuiltChangeNumber": 120, "LastSyncResult": "Success"}, "changes": [{"number": 123, "user": "maya", "time": "2026-11-04T06:30:00Z", "description": "test", "details": {"ContainsCode": True}, "summary": {"Verdict": "Good", "CurrentUsers": ["maya"], "Badges": []}}], "latestChangeTypes": [{"Name": "LatestChange", "Description": "Latest Change"}], "apiUrl": "http://localhost"})
+            snapshot = {
+                "workspace": {"ClientName": "fixture"},
+                "state": {"CurrentChangeNumber": 123, "LastBuiltChangeNumber": 120, "LastSyncResult": "Success"},
+                "changes": [
+                    {"number": 123, "user": "maya", "time": "2026-11-04T06:30:00Z", "description": "test", "details": {"ContainsCode": True}, "summary": {"Verdict": "Good", "CurrentUsers": ["maya"], "Badges": []}},
+                    {"number": 122, "description": "An earlier change"},
+                ],
+                "latestChangeTypes": [{"Name": "LatestChange", "Description": "Latest Change"}],
+                "apiUrl": "http://localhost",
+            }
+            pane.apply_snapshot(snapshot)
             self.assertIn("Current CL 123", pane.overview.text())
-            self.assertEqual(pane.visible_change_numbers(), [123])
+            self.assertEqual(pane.visible_change_numbers(), [123, 122])
             self.assertIn("CURRENT", pane.table.item(0, 6).text())
             self.assertIn("Good", pane.table.item(0, 6).text())
+            for column in range(pane.table.columnCount()):
+                self.assertTrue(pane.table.item(0, column).font().bold())
+                self.assertFalse(pane.table.item(1, column).font().bold())
             pane.table.selectRow(0)
             self.assertEqual(pane.selected_change(), 123)
+            pane.apply_snapshot({**snapshot, "state": {**snapshot["state"], "CurrentChangeNumber": 122}})
+            self.assertFalse(pane.table.item(0, 1).font().bold())
+            self.assertTrue(pane.table.item(1, 1).font().bold())
+            self.assertEqual(pane.selected_change(), 123)
             window.close()
+
+    def test_changelist_drag_keeps_selection_and_modifier_clicks_extend_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1440, 800)
+            window.show()
+            pane.apply_snapshot({"workspace": {}, "changes": [{"number": number} for number in (103, 102, 101)]})
+            APP.processEvents()
+            viewport = pane.table.viewport()
+            first = pane.table.visualItemRect(pane.table.item(0, 1)).center()
+            last = pane.table.visualItemRect(pane.table.item(2, 1)).center()
+            left = Qt.MouseButton.LeftButton
+
+            QTest.mousePress(viewport, left, pos=first)
+            QTest.mouseMove(viewport, last)
+            QTest.mouseRelease(viewport, left, pos=last)
+            self.assertEqual(pane.selected_changes(), [103])
+
+            QTest.mouseClick(viewport, left, Qt.KeyboardModifier.ControlModifier, last)
+            self.assertEqual(set(pane.selected_changes()), {103, 101})
+            QTest.mouseClick(viewport, left, pos=first)
+            QTest.mouseClick(viewport, left, Qt.KeyboardModifier.ShiftModifier, last)
+            self.assertEqual(set(pane.selected_changes()), {103, 102, 101})
+            QTest.mouseClick(viewport, left, pos=first)
+            self.assertEqual(pane.selected_changes(), [103])
 
     def test_project_header_prefers_project_logo_and_falls_back_to_app_icon(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -352,7 +543,7 @@ class DesktopTests(unittest.TestCase):
 
             with patch.object(pane, "update") as update, patch.object(pane, "show_header_step_menu") as steps:
                 pane.apply_snapshot(snapshot)
-                for label in ("/project/A & B.uproject", "Settings…", "Connect to Horde…", "//Example/Main", "Sync To…", "Unreal Editor", "Editor Arguments…", "SDK Info", "Perforce", "Open IDE", "File Manager", "Build Health", "CI (Success)", "More…"):
+                for label in ("/project/A & B.uproject", "Settings…", "Connect to Horde…", "//Example/Main", "Sync To…", "Unreal Editor", "Editor Arguments…", "SDK Info", "Perforce", "Open IDE", "Open Solution…", "File Manager", "Build Health", "CI (Success)", "More…"):
                     self.assertIn(f'>{escape(label)}</a>', pane.overview.text())
                 self.assertIn('>CL Actions ▾</a>', pane.overview.text())
                 activate("Current CL 123")
@@ -390,13 +581,39 @@ class DesktopTests(unittest.TestCase):
                     self.assertNotIn("Sync Now", pane.overview.text())
                     activate("Hide Log")
                     self.assertTrue(pane.log.isHidden())
+                    self.assertEqual(pane.log_toggle.text(), "Show Log")
                     activate("Show Log")
                     self.assertFalse(pane.log.isHidden())
+                    self.assertEqual(pane.log_toggle.text(), "Hide Log")
                     activate("Cancel")
                     cancel.assert_called_once()
                 finally:
                     pane.client.pending.clear()
                     pane.update_controls()
+
+    def test_log_button_toggles_the_log_while_idle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            window.resize(1150, 850)
+            window.show()
+            pane.apply_snapshot({"workspace": {}, "state": {"LastSyncResult": "Success"}})
+            pane.log.setPlainText("Sync completed.")
+            APP.processEvents()
+            original_height = pane.log.height()
+            self.assertFalse(pane.client.busy)
+            self.assertTrue(pane.log_toggle.isVisible())
+            self.assertTrue(pane.log_toggle.isEnabled())
+            pane.log_toggle.click()
+            self.assertTrue(pane.log.isHidden())
+            self.assertEqual(pane.log_toggle.text(), "Show Log")
+            pane.log_toggle.click()
+            APP.processEvents()
+            self.assertTrue(pane.log.isVisible())
+            self.assertEqual(pane.log_toggle.text(), "Hide Log")
+            self.assertEqual(pane.log.toPlainText(), "Sync completed.")
+            self.assertAlmostEqual(pane.log.height(), original_height, delta=5)
 
     def test_update_progress_shows_the_result_after_the_last_progress_message(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -428,6 +645,66 @@ class DesktopTests(unittest.TestCase):
                 request.call_args.kwargs["on_error"]({"message": "Workspace backend exited."})
                 self.assertEqual(pane.progress.text(), "Failed")
                 self.assertIn("Workspace backend exited.", pane.log.toPlainText())
+
+    def test_archive_availability_preserves_preference_and_marks_missing_builds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture", binaries=True), connect=False)
+            snapshot = {
+                "workspace": {},
+                "changes": [{"number": 124, "missingArchive": "Editor"}, {"number": 123}],
+                "archives": [{"Name": "Editor", "Type": "Editor", "revisions": [{"change": 123}]}],
+            }
+            with patch.object(pane, "run_update") as run, patch.object(QMessageBox, "information") as info:
+                pane.apply_snapshot({**snapshot, "archives": [{"Name": "Editor", "revisions": []}]})
+                self.assertFalse(pane.binary.isEnabled())
+                self.assertFalse(pane.binary.isChecked())
+                self.assertTrue(pane.profile.binaries)
+                pane.update("sync", change=124)
+                self.assertFalse(run.call_args.kwargs["binaries"])
+                self.assertTrue(run.call_args.kwargs["binariesEnabled"])
+                run.reset_mock()
+                pane.apply_snapshot(snapshot)
+                self.assertTrue(pane.binary.isEnabled())
+                self.assertTrue(pane.binary.isChecked())
+                self.assertEqual(pane.table.item(0, 0).data(DIM_BADGES_ROLE), "row")
+                self.assertIsNone(pane.table.item(1, 0).data(DIM_BADGES_ROLE))
+                pane.table.selectRow(0)
+                self.assertEqual(pane.selected_change(), 124)
+                pane.update("sync", change=124)
+                info.assert_called_once()
+                self.assertIn("No compatible Editor binaries", info.call_args.args[2])
+                run.assert_not_called()
+                pane.update("sync", change=123)
+                self.assertTrue(run.call_args.kwargs["binaries"])
+
+    def test_sync_now_reviews_an_older_target_before_submitting_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            pane.apply_snapshot({"workspace": {}, "latestChangeTypes": [{"Name": "LatestChange"}]})
+            preflight = {"result": "ConfirmEarlierSync", "change": 123, "lastSubmitted": 125}
+            with patch.object(pane, "call") as call, patch.object(QMessageBox, "warning") as warn:
+                pane.update("sync", latest=True)
+                review = call.call_args.args[1]
+                warn.return_value = QMessageBox.StandardButton.No
+                review(preflight)
+                call.assert_called_once()
+                self.assertEqual(pane.progress.text(), "Cancelled")
+                self.assertEqual(warn.call_args.args[-1], QMessageBox.StandardButton.No)
+                self.assertIn("125", warn.call_args.args[2])
+                warn.return_value = QMessageBox.StandardButton.Yes
+                review(preflight)
+                self.assertEqual(call.call_args.kwargs["approvedTarget"], 123)
+                self.assertEqual(call.call_args.kwargs["approvedLastSubmitted"], 125)
+                self.assertEqual(call.call_args.kwargs["latestType"], "LatestChange")
+                warn.reset_mock()
+                pane.update("sync", latest=True, scheduled=True)
+                call.call_args.args[1](preflight)
+                warn.assert_not_called()
+                self.assertEqual(pane.progress.text(), "Skipped")
 
     def test_stream_picker_routes_the_choice_and_reviews_opened_files_before_switch(self):
         with tempfile.TemporaryDirectory() as folder:

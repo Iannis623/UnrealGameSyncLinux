@@ -14,16 +14,25 @@ internal sealed partial class BridgeSession
 
     object ArchiveDtos() => channels.Select(channel => new { channel.Name, channel.Type, channel.ToolTip, channel.IgnoreRequiredBadges, revisions = channel.ChangeNumberToArchive.Select(pair => new { change = pair.Key, key = pair.Value.Key }) }).ToArray();
 
+    string? ArchivesUnavailableReason()
+    {
+        if (Context.UserProjectSettings.ArchivesDeactivated) return "Archives are disabled in project settings.";
+        if (Context.ProjectInfo!.IsUEFNProject && !Context.UserWorkspaceSettings!.SyncBaseContent) return "Enable Sync UEFN base content to use precompiled binaries.";
+        return channels.Any(channel => channel.HasAny()) ? null : "No precompiled archives are available for this project.";
+    }
+
+    string ArchiveChangeOverride() => perforce!.LatestProjectConfigFile.FindSection(Context.ProjectInfo!.ProjectIdentifier)?.GetValue("ArchivesChangeListOverride", "")?.Trim() ?? "";
+
     async Task SelectArchivesAsync(JsonElement request, WorkspaceUpdateContext update, CancellationToken cancellation)
     {
-        if (Context.UserProjectSettings!.ArchivesDeactivated) throw new InvalidOperationException("Archives are disabled in project settings.");
+        if (Context.UserProjectSettings!.ArchivesDeactivated) throw new ArchiveUnavailableException("Archives are disabled in project settings. Turn off Precompiled binaries to sync from source.");
         channels = await EnumerateArchivesAsync(cancellation);
+        if (ArchivesUnavailableReason() is { } unavailable) throw new ArchiveUnavailableException(unavailable + " Turn off Precompiled binaries to sync from source.");
         string[] selected = Strings(request, "archiveChannels");
         if (selected.Length == 0) selected = SelectedChannels().Select(channel => channel.Name).ToArray();
         if (selected.Length == 0) throw new InvalidOperationException("Choose at least one configured archive channel; no archive is assumed automatically.");
         int archiveChange = update.ChangeNumber;
-        ConfigSection? section = perforce!.LatestProjectConfigFile.FindSection(Context.ProjectInfo!.ProjectIdentifier);
-        string changeOverride = section?.GetValue("ArchivesChangeListOverride", "") ?? "";
+        string changeOverride = ArchiveChangeOverride();
         if (changeOverride.Length > 0) archiveChange = await ArchiveOverrideFactory.Create(changeOverride, Context.PerforceClient!.Settings, Log).GetChangelistAsync(archiveChange);
         HashSet<string> types = new(StringComparer.Ordinal);
         foreach (string type in channels.Select(channel => channel.Type).Concat(Context.WorkspaceState!.Current.ExpandedArchiveTypes).Distinct()) update.ArchiveTypeToArchive[type] = null;
@@ -33,30 +42,38 @@ internal sealed partial class BridgeSession
             BaseArchiveChannel channel = channels.FirstOrDefault(channel => channel.Name == name) ?? throw new InvalidOperationException($"Archive channel not found: {name}");
             if (!types.Add(channel.Type)) throw new InvalidOperationException($"Choose only one archive channel of type {channel.Type}.");
             IArchive? archive = changeOverride.Length > 0 ? channel.TryGetArchiveForChangeNumber(archiveChange, archiveChange) : ArchiveForChange(channel, update.ChangeNumber);
-            if (archive == null) throw new InvalidOperationException($"No compatible {channel.Name} archive for CL {update.ChangeNumber}. Load more changelists or choose another change.");
+            if (archive == null) throw new ArchiveUnavailableException(MissingArchiveMessage(channel.Name, update.ChangeNumber));
             update.ArchiveTypeToArchive[channel.Type] = archive;
             if (channel.Type == IArchiveChannel.EditorArchiveType) update.Options &= ~(WorkspaceUpdateOptions.Build | WorkspaceUpdateOptions.GenerateProjectFiles | WorkspaceUpdateOptions.OpenSolutionAfterSync);
         }
         if (selectedChannels.Count == 1 && !selectedChannels[0].IgnoreRequiredBadges && !CumulativeBadgesPass(update.ChangeNumber, ProjectRequiredBadges())) throw new InvalidOperationException("This changelist has not passed the project's required badges.");
         update.Options |= WorkspaceUpdateOptions.SyncArchives;
         List<string> filters = new();
-        ConfigUtils.GetProjectSettings(perforce.LatestProjectConfigFile, Context.ProjectInfo!.ProjectIdentifier, "ZippedBinariesSyncFilter", filters);
+        ConfigUtils.GetProjectSettings(perforce!.LatestProjectConfigFile, Context.ProjectInfo!.ProjectIdentifier, "ZippedBinariesSyncFilter", filters);
         update.SyncFilter.AddRange(filters);
     }
 
     // Same code-boundary traversal as WorkspaceControl.GetArchiveForChangeNumberUncached.
-    IArchive? ArchiveForChange(IArchiveChannel channel, int change)
+    static string MissingArchiveMessage(string name, int change) =>
+        $"No compatible {name} binaries are available for CL {change}. To sync this changelist from source, turn off Precompiled binaries.";
+
+    IArchive? ArchiveForChange(BaseArchiveChannel channel, int change, List<int>? history = null)
+        => FindArchiveForChange(channel, change, history ?? perforce!.GetChanges().Select(record => record.Number).Order().ToList(), IsContentOnlyChange);
+
+    bool IsContentOnlyChange(int change) => perforce!.TryGetChangeDetails(change, out PerforceChangeDetails? details) && !details.ContainsCode;
+
+    internal static IArchive? FindArchiveForChange(BaseArchiveChannel channel, int change, List<int> numbers, Func<int, bool> isContentOnly)
     {
-        List<int> numbers = perforce!.GetChanges().Select(record => record.Number).Order().ToList();
+        if (!channel.HasAny()) return null;
         int index = numbers.BinarySearch(change);
         if (index < 0) return null;
-        while (index > 0 && perforce.TryGetChangeDetails(numbers[index], out PerforceChangeDetails? detail) && !detail.ContainsCode) index--;
+        while (index > 0 && isContentOnly(numbers[index])) index--;
         while (index < numbers.Count)
         {
             IArchive? archive = channel.TryGetArchiveForChangeNumber(numbers[index], change);
             if (archive != null) return archive;
             index++;
-            if (index >= numbers.Count || !perforce.TryGetChangeDetails(numbers[index], out PerforceChangeDetails? next) || next.ContainsCode) return null;
+            if (index >= numbers.Count || !isContentOnly(numbers[index])) return null;
         }
         return null;
     }
@@ -89,6 +106,8 @@ internal sealed partial class BridgeSession
 
     List<BaseArchiveChannel> SelectedChannels()
     {
+        if (archiveChannelNames.Length > 0)
+            return archiveChannelNames.Select(name => channels.FirstOrDefault(channel => channel.Name == name)).OfType<BaseArchiveChannel>().ToList();
         List<BaseArchiveChannel> project = ChannelsByPreference(channels, Context.UserProjectSettings.Archives);
         return project.Count > 0 ? project : ChannelsByPreference(channels, DesktopSettings.Archives);
     }
@@ -134,7 +153,7 @@ internal sealed partial class BridgeSession
         List<int> sorted = perforce!.GetChanges().Select(change => change.Number).Order().ToList();
         HashSet<int> visible = request.TryGetProperty("visibleChanges", out JsonElement visibleElements) ? visibleElements.EnumerateArray().Select(value => value.GetInt32()).ToHashSet() : sorted.ToHashSet();
         List<BaseArchiveChannel> selectedChannels = Flag(request, "binaries") && !Context.UserProjectSettings.ArchivesDeactivated ? SelectedChannels() : new();
-        bool Eligible(int number) => selectedChannels.All(channel => ArchiveForChange(channel, number) != null) && (selectedChannels.Count != 1 || selectedChannels[0].IgnoreRequiredBadges || CumulativeBadgesPass(number, ProjectRequiredBadges()));
+        bool Eligible(int number) => selectedChannels.All(channel => ArchiveForChange(channel, number, sorted) != null) && (selectedChannels.Count != 1 || selectedChannels[0].IgnoreRequiredBadges || CumulativeBadgesPass(number, ProjectRequiredBadges()));
         HashSet<int> promoted = perforce.GetPromotedChangeNumbers();
         foreach (int change in sorted.AsEnumerable().Reverse())
         {
@@ -157,3 +176,5 @@ internal sealed partial class BridgeSession
         throw new InvalidOperationException("No loaded changelist meets this selector. Check metadata/CI status or load more history.");
     }
 }
+
+internal sealed class ArchiveUnavailableException(string message) : InvalidOperationException(message);

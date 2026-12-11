@@ -204,7 +204,7 @@ class AutomationController(QObject):
                 if choice == QMessageBox.StandardButton.Cancel: done(3); return
                 if choice == QMessageBox.StandardButton.Yes: self.run_update(pane, {"mode": "sync", "change": number}, done, run); return
             run(); return
-        payload = {"mode": "sync", "latestType": pane.latest.currentData() or "LatestChange", "visibleChanges": [row["number"] for row in pane.rows], "binaries": pane.profile.binaries, "archiveChannels": pane.profile.archive_channels, "build": pane.profile.build_after, "generateProjectFiles": pane.profile.generate_project_files}
+        payload = {"mode": "sync", "latestType": pane.latest.currentData() or "LatestChange", "visibleChanges": [row["number"] for row in pane.rows], **pane.archive_update_options(), "build": pane.profile.build_after, "generateProjectFiles": pane.profile.generate_project_files}
         if action == "openproject":
             pane.client.request("launch", on_result=lambda _: done(0, pane.snapshot["projectFile"].encode()), on_error=lambda _: self.run_update(pane, payload, done, lambda: done(0, pane.snapshot["projectFile"].encode())))
             return
@@ -212,6 +212,13 @@ class AutomationController(QObject):
 
     def run_update(self, pane, payload, done, success):
         def result(value):
+            if value.get("result") == "ConfirmEarlierSync":
+                target, last_submitted = value["change"], value["lastSubmitted"]
+                if pane.confirm_earlier_sync(target, last_submitted):
+                    self.run_update(pane, {**payload, "approvedTarget": target, "approvedLastSubmitted": last_submitted}, done, success)
+                else:
+                    done(3)
+                return
             pane.set_status(value.get("message") or "")
             if value.get("result") in ("FilesToDelete", "FilesToClobber"):
                 from .native_dialogs import ChoicesDialog

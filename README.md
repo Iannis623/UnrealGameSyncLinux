@@ -12,7 +12,7 @@ The app is shown with **Skyward Relay**, a fictional Unreal project with simulat
 
 ### Workspace and changelists
 
-Browse changelists, see build and review status, and inspect change details alongside the sync log. The project header links to stream selection, the editor, and team tools.
+Browse changelists, see build and review status, and inspect change details alongside the sync log. Build badges with report links show a hand cursor on hover. Click one to open its CI report. The project header links to stream selection, the editor, and team tools.
 
 ![Skyward Relay workspace with the current Perforce changelist selected, editor build results, change details, and the sync log](docs/screenshots/workspace.png)
 
@@ -70,7 +70,8 @@ If you are upgrading from v1.1.4 or earlier, install the current release manuall
 2. Provide your Perforce server and user if they are not already configured. When a ticket is missing or expired, sign in with the password prompt. UnrealGameSyncLinux reconnects after sign-in and Perforce manages the ticket. For SSO, use **Project → Perforce SSO / terminal login…**, then **Open / reconnect**.
 3. If your team has a metadata API or Horde endpoint, enter its base URL in the workspace settings. Perforce history works independently of these optional services.
 4. Scroll to the bottom of the changelist list and choose **Show more…** to fetch older history. **Options → Sync filters** lets you toggle Global and Workspace categories. Project presets are read from your connected project.
-5. Configure Linux equivalents for optional IDE, editor, SDK, and custom-tool workflows. Review workspace cleanup candidates before selecting anything to delete.
+5. Use **Open Solution…** to pick an existing Unreal-generated `.sln`, `.slnf`, `.slnx`, or `.code-workspace` file. It opens in your default application for that file type. To choose another IDE, set a **Linux IDE command** such as `rider {solution}` or `code {solution}` in **Application settings**.
+6. Configure Linux equivalents for optional editor, SDK, and custom-tool workflows. Review workspace cleanup candidates before selecting anything to delete.
 
 ## Develop and test
 

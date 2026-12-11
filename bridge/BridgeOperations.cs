@@ -20,6 +20,7 @@ internal sealed partial class BridgeSession
         Dictionary<string, byte[]?> written = new();
         var recovery = System.Text.Json.Nodes.JsonNode.Parse(connection.GetRawText())!.AsObject();
         recovery["configuration"] = configuration; recovery["binariesEnabled"] = useBinaries; recovery["editorArguments"] = JsonSerializer.SerializeToNode(editorArguments);
+        recovery["archiveChannels"] = JsonSerializer.SerializeToNode(archiveChannelNames);
         try { return await ApplyConfigurationAsync(request, written); }
         catch (Exception original)
         {
@@ -58,6 +59,7 @@ internal sealed partial class BridgeSession
         if (request.TryGetProperty("editorArguments", out _)) editorArguments = Strings(request, "editorArguments");
         if (request.TryGetProperty("editorArgumentsPrompt", out _)) DesktopSettings.EditorArgumentsPrompt = Flag(request, "editorArgumentsPrompt");
         if (request.TryGetProperty("binariesEnabled", out _)) useBinaries = Flag(request, "binariesEnabled");
+        if (request.TryGetProperty("archiveChannels", out _)) archiveChannelNames = Strings(request, "archiveChannels");
         if (request.TryGetProperty("editorArgumentOverrides", out JsonElement argumentRules))
         {
             List<LockableEditorArgument> validated = argumentRules.EnumerateArray().Select(value => new LockableEditorArgument(Text(value, "Name"), Flag(value, "Enabled"))).ToList();
@@ -160,7 +162,9 @@ internal sealed partial class BridgeSession
     {
         DomainContext c = Context;
         string mode = Text(request, "mode", "sync");
-        if (request.TryGetProperty("binaries", out _)) useBinaries = Flag(request, "binaries");
+        if (request.TryGetProperty("binariesEnabled", out _)) useBinaries = Flag(request, "binariesEnabled");
+        else if (request.TryGetProperty("binaries", out _)) useBinaries = Flag(request, "binaries");
+        if (request.TryGetProperty("archiveChannels", out _)) archiveChannelNames = Strings(request, "archiveChannels");
         if (mode is not ("sync" or "single" or "content" or "build" or "rebuild" or "projectFiles" or "exec")) throw new InvalidOperationException("Invalid update mode.");
         string leaseFile = Path.Combine(c.UserWorkspaceSettings!.RootDir.FullName, ".ugs", "kubuntu-update.lock");
         try { workspaceLease = new FileStream(leaseFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
@@ -183,6 +187,15 @@ internal sealed partial class BridgeSession
                     if (Flag(request, "binaries")) channels = await EnumerateArchivesAsync(cancellation);
                     if (request.TryGetProperty("latestType", out _)) change = await ResolveLatestAsync(Text(request, "latestType"), request, cancellation);
                     if (change <= 0) throw new InvalidOperationException("Choose a valid changelist.");
+                    if (mode == "sync" && request.TryGetProperty("latestType", out _))
+                    {
+                        int current = c.WorkspaceState!.Current.CurrentChangeNumber;
+                        if (change < current)
+                            throw new InvalidOperationException($"The workspace is already synced to CL {current}, which is newer than the latest eligible CL {change}.");
+                        int lastSubmitted = perforce!.LastChangeByCurrentUser;
+                        if (NeedsEarlierSyncApproval(change, lastSubmitted, Int(request, "approvedTarget", -1), Int(request, "approvedLastSubmitted", -1)))
+                            return new { success = false, result = "ConfirmEarlierSync", change, lastSubmitted };
+                    }
                 }
                 WorkspaceUpdateOptions options = mode switch
                 {
@@ -279,6 +292,9 @@ internal sealed partial class BridgeSession
         }
         finally { workspaceLease?.Dispose(); workspaceLease = null; }
     }
+
+    internal static bool NeedsEarlierSyncApproval(int target, int lastSubmitted, int approvedTarget, int approvedLastSubmitted) =>
+        target < lastSubmitted && (target != approvedTarget || lastSubmitted != approvedLastSubmitted);
 
     static async Task ReportProgressAsync(WorkspaceUpdate update, int change, CancellationToken cancellation)
     {

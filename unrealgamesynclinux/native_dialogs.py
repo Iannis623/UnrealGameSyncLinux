@@ -197,7 +197,9 @@ class PreferencesDialog(_Dialog):
     def __init__(self, options: dict[str, Any], parent: QWidget | None = None):
         super().__init__(parent); self.setWindowTitle("Preferences"); self._options = deepcopy(options)
         self.bridge = QLineEdit(str(options.get("bridge", "")))
-        self.ide = QLineEdit(str(options.get("ide", ""))); self.ide.setPlaceholderText("code --goto {project}  # {project}, {root}, {change}")
+        self.ide = QLineEdit(str(options.get("ide", "")))
+        self.ide.setPlaceholderText("rider {solution}")
+        self.ide.setToolTip("Use {solution} for the generated solution or workspace, {project} for the .uproject file, or {root} for the workspace folder.")
         self.p4v = QLineEdit(str(options.get("p4v", "p4v"))); self.p4 = QLineEdit(str(options.get("p4", "p4"))); self.terminal = QLineEdit(str(options.get("terminal", "konsole")))
         self.tab_label = QComboBox(); self.tab_label.addItems(["Stream", "Workspace", "Root", "Project"]); self.tab_label.setCurrentText(str(options.get("tab_label", "Project")))
         self.startup = QCheckBox("Start on login"); self.startup.setChecked(bool(options.get("startup", False)))

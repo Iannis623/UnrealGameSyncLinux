@@ -10,26 +10,29 @@ import os
 from pathlib import Path
 import re
 import shlex
+from string import Formatter
 import sys
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Slot
+from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QSignalBlocker, QTimer, Qt, QUrl, Slot
 from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSizePolicy, QSplitter, QSystemTrayIcon,
-    QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 from PySide6.QtGui import QDesktopServices
 
 from . import APP_COMMAND, APP_ICON, APP_NAME, __version__, desktop_quote
 from .app import apply_theme
+from .badges import BADGES_ROLE, DIM_BADGES_ROLE, TYPE_BADGES, BadgeDelegate, build_report_url
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
 from .desktop_store import DesktopProfile, DesktopStore, schedule_due
 from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceCleanupDialog, WorkspaceDialog, perforce_password
+from .solutions import generated_solutions
 
 
 INITIAL_HISTORY_LIMIT = 100
@@ -52,8 +55,10 @@ def launch_detached(argv: list[str], directory: str = ""):
         raise OSError(f"Could not launch {argv[0]}. Check its path and permissions.")
 
 
-def expanded_command(template: str, snapshot: dict, change: int = 0, extra_arguments: str = "") -> list[str]:
+def expanded_command(template: str, snapshot: dict, change: int = 0, extra_arguments: str = "", *, solution: Path | None = None) -> list[str]:
     values = {"root": snapshot.get("rootDirectory", ""), "project": snapshot.get("projectFile", ""), "change": str(change), "server": (snapshot.get("workspace") or {}).get("ServerAndPort", ""), "user": (snapshot.get("workspace") or {}).get("UserName", ""), "client": (snapshot.get("workspace") or {}).get("ClientName", ""), "arguments": extra_arguments}
+    if solution is not None:
+        values["solution"] = str(solution)
     result = []
     for argument in tokens(template):
         if argument == "{arguments}": result.extend(shlex.split(extra_arguments))
@@ -113,6 +118,59 @@ class ProjectHeader(QWidget):
                 painter.fillRect(self.rect(), gradient)
 
 
+class ChangelistTable(QTableWidget):
+    selection_modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+
+    def __init__(self, rows, columns):
+        super().__init__(rows, columns)
+        self._pressed_report = None
+        self.setMouseTracking(True)
+
+    def report_at(self, position):
+        index = self.indexAt(position.toPoint())
+        if index.column() != 5:
+            return None
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.rect = self.visualRect(index)
+        if url := self.itemDelegateForIndex(index).report_at(option, index, position):
+            return index.data(Qt.ItemDataRole.UserRole), url
+        return None
+
+    def clicked_report(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not event.modifiers() & self.selection_modifiers:
+            return self.report_at(event.position())
+        return None
+
+    def mousePressEvent(self, event):
+        self._pressed_report = self.clicked_report(event)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pressed_report = self._pressed_report
+        self._pressed_report = None
+        super().mouseReleaseEvent(event)
+        if pressed_report is not None and pressed_report == self.clicked_report(event):
+            QDesktopServices.openUrl(pressed_report[1])
+
+    def mouseDoubleClickEvent(self, event):
+        if self.clicked_report(event) is not None:
+            self._pressed_report = None
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not event.buttons():
+            if self.report_at(event.position()) is not None:
+                self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.viewport().unsetCursor()
+        if event.buttons() & Qt.MouseButton.LeftButton and not event.modifiers() & self.selection_modifiers:
+            return
+        super().mouseMoveEvent(event)
+
+
 class WorkspacePane(QWidget):
     def __init__(self, owner: "DesktopWindow", profile: DesktopProfile):
         super().__init__()
@@ -121,7 +179,7 @@ class WorkspacePane(QWidget):
         self.branch_message = ""
         self.header_actions = {}
         self.update_change: int | None = None
-        self.header_log_height = 0
+        self.log_height = 0
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
@@ -186,10 +244,11 @@ class WorkspacePane(QWidget):
         self.content_splitter = QSplitter(Qt.Orientation.Vertical)
         self.content_splitter.setChildrenCollapsible(False)
         self.content_splitter.setHandleWidth(8)
-        self.table = QTableWidget(0, 8); self.table.setHorizontalHeaderLabels(["Type", "Change", "Submitted", "Author", "Description", "CIS", "Status / users", "Bisect"])
+        self.table = ChangelistTable(0, 8); self.table.setHorizontalHeaderLabels(["Type", "Change", "Submitted", "Author", "Description", "CIS", "Status / users", "Bisect"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.setWordWrap(False); self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((0, 85), (1, 85), (2, 150), (3, 105), (5, 160), (6, 150), (7, 85)): self.table.setColumnWidth(col, width)
+        for col, width in ((0, 164), (1, 85), (2, 150), (3, 105), (5, 232), (6, 150), (7, 85)): self.table.setColumnWidth(col, width)
+        self.table.setItemDelegate(BadgeDelegate(self.table))
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); self.table.customContextMenuRequested.connect(self.context_menu)
         self.table.itemSelectionChanged.connect(self.selection_changed)
         self.table.itemDoubleClicked.connect(self.sync_double_clicked_change)
@@ -224,6 +283,9 @@ class WorkspacePane(QWidget):
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.addWidget(self.content_splitter, 1)
         progress_row = QHBoxLayout(); self.progress = QProgressBar(); self.progress.setRange(0, 1000); self.progress.setValue(0); progress_row.addWidget(self.progress, 1)
+        self.log_toggle = QPushButton("Hide Log")
+        self.log_toggle.clicked.connect(lambda: self.toggle_log())
+        progress_row.addWidget(self.log_toggle)
         self.cancel = QPushButton("Cancel operation"); self.cancel.clicked.connect(self.client.cancel); progress_row.addWidget(self.cancel); body_layout.addLayout(progress_row)
 
         self.drawer_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -318,7 +380,7 @@ class WorkspacePane(QWidget):
             else:
                 (on_error or self.failed)(error)
 
-        self.call("open", opened, on_error=open_failed, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
+        self.call("open", opened, on_error=open_failed, directory=profile.directory, server=profile.server, user=profile.user, client=profile.client, clientProject=profile.client_project, configuration=profile.configuration, binariesEnabled=profile.binaries, archiveChannels=profile.archive_channels, apiUrl=profile.api_url, hordeUrl=profile.horde_url, editorArguments=profile.editor_arguments, **extra)
 
     def refresh_monitor(self):
         if not self.ready or self.needs_reopen or self.client.busy or self.client.stopping:
@@ -455,7 +517,7 @@ class WorkspacePane(QWidget):
         if client := workspace.get("ClientName"):
             summary.append(link(client))
         if busy:
-            summary.extend((link("Show Log" if self.log.isHidden() else "Hide Log", self.toggle_header_log), link("Cancel", self.client.cancel)))
+            summary.extend((link("Show Log" if self.log.isHidden() else "Hide Log", self.toggle_log), link("Cancel", self.client.cancel)))
         elif idle and state.get("BisectChanges"):
             passing, failing, candidates = self.bisect_range()
             summary.extend(change_link(f"{label} CL {number}", number) for label, number in (("Pass", passing), ("Fail", failing)) if number is not None)
@@ -473,6 +535,7 @@ class WorkspacePane(QWidget):
         programs.append(link("Perforce", self.open_p4v))
         if not options.get("editorArchive"):
             programs.append(link("Open IDE", self.open_ide))
+            programs.append(link("Open Solution…", self.open_solution))
         if idle:
             programs.extend(link(tool["label"], lambda tool=tool: self.launch_tool_link(tool["name"], tool["label"])) for tool in options.get("tools") or [])
             groups = {}
@@ -504,7 +567,7 @@ class WorkspacePane(QWidget):
         last_result = state.get("LastSyncResult", "Unknown")
         history = [change_link(f"Last build CL {last_build}", last_build)] if last_build > 0 else []
         if last_result not in ("Unknown", "Success") and state.get("LastSyncChangeNumber", -1) > 0:
-            history.extend((link(f"Last sync: {last_result}", self.show_last_sync), link("Show Log", lambda: self.toggle_header_log(True))))
+            history.extend((link(f"Last sync: {last_result}", self.show_last_sync), link("Show Log", lambda: self.toggle_log(True))))
         elif last_result != "Unknown":
             history.append(link(f"Last result {last_result}"))
         if history:
@@ -654,17 +717,18 @@ class WorkspacePane(QWidget):
         self.add_header_step_actions(menu, items)
         menu.exec(self.header_menu_position())
 
-    def toggle_header_log(self, visible=None):
+    def toggle_log(self, visible=None):
         visible = self.log.isHidden() if visible is None else visible
         if visible == self.log.isHidden():
             sizes = self.content_splitter.sizes()
             if not visible:
-                self.header_log_height = sizes[2]
+                self.log_height = sizes[2]
             self.log.setVisible(visible)
-            height = self.header_log_height if visible else self.log.parentWidget().minimumSizeHint().height()
+            height = self.log_height if visible else self.log.parentWidget().minimumSizeHint().height()
             sizes[0] += sizes[2] - height
             sizes[2] = height
             self.content_splitter.setSizes(sizes)
+        self.log_toggle.setText("Hide Log" if visible else "Show Log")
         self.render_header_links()
         if visible:
             self.log.setFocus()
@@ -707,18 +771,31 @@ class WorkspacePane(QWidget):
         self.table.clearSpans()
         self.table.setRowCount(0)
         self.table.setRowCount(len(visible) + int(show_footer))
+        current_font = self.table.font()
+        current_font.setBold(True)
+        archive_mode = self.profile.binaries and not self.archives_unavailable()
         for row, change in enumerate(visible):
             number = int(change["number"]); details = change.get("details") or {}; summary = change.get("summary") or {}
-            kind = "/".join(label for field, label in (("ContainsCode", "Code"), ("ContainsContent", "Content"), ("ContainsUEFN", "UEFN")) if details.get(field)) or "…"
+            types = [(label, label.casefold(), None) for field, label in TYPE_BADGES if details.get(field)] or [("Unknown", "unknown", None)]
+            kind = " / ".join(label for label, _, _ in types)
             try:
                 submitted = datetime.fromisoformat(change.get("time", "").replace("Z", "+00:00"))
                 if submitted.tzinfo is None: submitted = submitted.replace(tzinfo=timezone.utc)
                 submitted = submitted.astimezone(timezone(timedelta(seconds=self.snapshot.get("serverTimeZoneSeconds") or 0))) if self.profile.time_zone == "server" else submitted.astimezone()
                 time_text = submitted.strftime("%Y-%m-%d %H:%M")
             except (ValueError, TypeError): time_text = str(change.get("time", ""))
-            badges = summary.get("Badges") or []; cis = ", ".join(f"{badge.get('BuildType')}: {badge.get('Result')}" for badge in badges)
+            builds = []
+            build_results = []
+            for badge in summary.get("Badges") or []:
+                name = badge.get("BuildType") or badge.get("BadgeName") or "Build"
+                label = badge.get("BadgeLabel") or name.rsplit(":", 1)[-1]
+                result = badge.get("Result") or "Unknown"
+                builds.append((label, result.casefold(), build_report_url(badge.get("Url"))))
+                build_results.append(f"{name}: {result}")
+            cis = ", ".join(build_results)
             star = summary.get("LastStarReview") or {}; starred = star.get("Type") == "Starred" or number in (self.snapshot.get("promotedChanges") or [])
             current = (self.snapshot.get("state") or {}).get("CurrentChangeNumber") == number
+            missing_archive = change.get("missingArchive") if archive_mode else None
             verdict = summary.get("Verdict", "Unknown")
             status = ("CURRENT · " if current else "") + ("★ · " if starred else "") + verdict + " " + ", ".join(summary.get("CurrentUsers") or [])
             investigation = change.get("investigating") or []
@@ -728,7 +805,20 @@ class WorkspacePane(QWidget):
             values = [kind, str(number), time_text, author, " ".join((change.get("description") or "").split()), cis, status, bisect]
             for column, text in enumerate(values):
                 item = QTableWidgetItem(str(text)); item.setData(Qt.ItemDataRole.UserRole, number); item.setToolTip(change.get("description") or "")
-                if current: item.setBackground(QColor("#215e61"))
+                if column == 0:
+                    item.setData(BADGES_ROLE, types)
+                    item.setToolTip(kind)
+                elif column == 5 and builds:
+                    item.setData(BADGES_ROLE, builds)
+                    item.setToolTip("\n".join(build_results))
+                if missing_archive:
+                    item.setData(DIM_BADGES_ROLE, "badges" if current else "row")
+                    item.setToolTip("\n".join(filter(None, (item.toolTip(), f"No compatible {missing_archive} binaries for CL {number}."))))
+                if current:
+                    item.setFont(current_font)
+                    item.setBackground(QColor("#215e61"))
+                elif missing_archive:
+                    item.setForeground(self.table.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
                 elif verdict == "Bad": item.setForeground(QColor("#e88787"))
                 elif verdict == "Good": item.setForeground(QColor("#72d6c4"))
                 self.table.setItem(row, column, item)
@@ -810,6 +900,15 @@ class WorkspacePane(QWidget):
             return True
         except (OSError, ValueError, KeyError) as error: self.failed({"message": str(error)}); return False
 
+    def archives_unavailable(self):
+        if (self.snapshot.get("project") or {}).get("ArchivesDeactivated"):
+            return "Archives are disabled in project settings."
+        return self.snapshot.get("archivesUnavailable") or ("" if any(channel.get("revisions") for channel in self.snapshot.get("archives") or ()) else "No precompiled archives are available for this project.")
+
+    def archive_update_options(self):
+        return {"binaries": self.profile.binaries and not self.archives_unavailable(),
+                "binariesEnabled": self.profile.binaries, "archiveChannels": self.profile.archive_channels}
+
     def update_controls(self, *_):
         idle = not self.client.busy; enabled = self.ready and not self.needs_reopen and idle
         if idle:
@@ -819,7 +918,13 @@ class WorkspacePane(QWidget):
         self.reopen.setEnabled(idle)
         self.sign_in.setVisible(self.login_challenge is not None)
         self.sign_in.setEnabled(idle)
-        for widget in (self.sync, self.refresh, self.run, self.options_button, self.build_after, self.run_after, self.ide_after, self.binary): widget.setEnabled(enabled)
+        for widget in (self.sync, self.refresh, self.run, self.options_button, self.build_after, self.run_after, self.ide_after): widget.setEnabled(enabled)
+        unavailable = self.archives_unavailable() if self.ready else "Connect this workspace to check for precompiled archives."
+        self.binary.setEnabled(enabled and not unavailable)
+        self.binary.setToolTip(unavailable or "Use the channels selected in Precompiled archive channels.")
+        if idle or unavailable:
+            with QSignalBlocker(self.binary):
+                self.binary.setChecked(self.profile.binaries and not unavailable)
         self.cancel.setEnabled(not idle)
         self.update_history_button()
         self.render_header_links()
@@ -841,10 +946,16 @@ class WorkspacePane(QWidget):
         number = selected or (self.snapshot.get("state") or {}).get("CurrentChangeNumber", -1)
         if not latest and mode in ("sync", "single", "content") and selected <= 0:
             self.failed({"message": "Select one changelist."}); return
-        payload = {"mode": mode, "change": number, "configuration": self.profile.configuration, "build": self.profile.build_after and mode in ("sync", "single"), "runAfter": self.profile.run_after, "openIdeAfter": self.profile.ide_after, "generateProjectFiles": self.profile.generate_project_files and mode == "sync", "binaries": self.profile.binaries, "archiveChannels": self.profile.archive_channels, "scheduled": scheduled, **extra}
+        payload = {"mode": mode, "change": number, "configuration": self.profile.configuration, "build": self.profile.build_after and mode in ("sync", "single"), "runAfter": self.profile.run_after, "openIdeAfter": self.profile.ide_after, "generateProjectFiles": self.profile.generate_project_files and mode == "sync", **self.archive_update_options(), "scheduled": scheduled, **extra}
         if latest:
             payload["latestType"] = self.profile.schedule_type if scheduled else self.latest.currentData()
             payload["visibleChanges"] = self.visible_change_numbers()
+        elif mode in ("sync", "single", "content") and payload["binaries"]:
+            row = next((row for row in self.rows if row["number"] == number), {})
+            if archive := row.get("missingArchive"):
+                message = f"No compatible {archive} binaries are available for CL {number}. To sync this changelist from source, turn off Precompiled binaries."
+                QMessageBox.information(self, "Precompiled Binaries Unavailable", message)
+                return
         if not scheduled and mode in ("rebuild", "single", "content"):
             if QMessageBox.question(self, "Update workspace", f"Run {mode} for CL {number} in this workspace?") != QMessageBox.StandardButton.Yes: return
         self.run_update(**payload)
@@ -852,12 +963,34 @@ class WorkspacePane(QWidget):
     def run_update(self, **payload):
         self.progress.setValue(self.progress.minimum())
         self.progress.setFormat("Starting…")
-        self.call("update", self.update_result, on_error=self.update_failed, **payload)
+        def result(value):
+            if value.get("result") != "ConfirmEarlierSync":
+                self.update_result(value)
+                return
+            target, last_submitted = value["change"], value["lastSubmitted"]
+            if payload.get("scheduled"):
+                self.progress.setFormat("Skipped")
+                self.failed({"message": f"Scheduled sync skipped. CL {target} is older than your submitted CL {last_submitted}."})
+            elif self.confirm_earlier_sync(target, last_submitted):
+                self.run_update(**{**payload, "approvedTarget": target, "approvedLastSubmitted": last_submitted})
+            else:
+                self.progress.setFormat("Cancelled")
+        self.call("update", result, on_error=lambda error: self.update_failed(error, interactive=not payload.get("scheduled")), **payload)
 
-    def update_failed(self, error):
+    def confirm_earlier_sync(self, target, last_submitted):
+        message = (f"Sync Now selected CL {target}, which is older than your latest submitted CL {last_submitted}.\n\n"
+                   f"Changes you submitted after CL {target} will be removed from this workspace until you sync past them again. "
+                   "Your submitted changes will remain in Perforce.\n\nContinue syncing?")
+        return QMessageBox.warning(self, "Sync Before Your Last Submission", message,
+                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                   QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    def update_failed(self, error, *, interactive=False):
         self.update_change = None
         self.progress.setFormat("Failed")
         self.failed(error)
+        if interactive and error.get("type") == "ArchiveUnavailableException":
+            QMessageBox.information(self, "Precompiled Binaries Unavailable", error["message"])
 
     def update_result(self, value):
         self.update_change = None
@@ -886,7 +1019,7 @@ class WorkspacePane(QWidget):
                 self.progress.setFormat("Cancelled")
             return
         if value.get("launch"): self.start_launch_plan(value["launch"])
-        if value.get("openIde"): self.open_ide()
+        if value.get("openIde"): self.open_ide(automatic=True)
         self.owner.notify(self.profile.name, value.get("message", str(result)))
         self.call("snapshot", self.apply_snapshot)
 
@@ -902,12 +1035,45 @@ class WorkspacePane(QWidget):
         try: launch_detached([value["executable"], *(value.get("arguments") or [])], value.get("directory", ""))
         except (OSError, KeyError) as error: self.failed({"message": str(error)})
 
-    def open_ide(self):
+    def open_ide(self, *, automatic=False):
         try:
             template = self.owner.store.options.get("ide", "")
-            if not template: raise ValueError("Set your Linux IDE command in Application settings.")
-            launch_detached(expanded_command(template, self.snapshot, self.selected_change()), self.snapshot.get("rootDirectory", ""))
+            if not template or any(field == "solution" for _, field, _, _ in Formatter().parse(template)):
+                self.open_solution(automatic=automatic)
+            else:
+                launch_detached(expanded_command(template, self.snapshot, self.selected_change()), self.snapshot.get("rootDirectory", ""))
         except (ValueError, KeyError, OSError) as error: self.failed({"message": str(error)})
+
+    def open_solution(self, *, automatic=False):
+        try:
+            solutions = generated_solutions(self.snapshot)
+            if not solutions:
+                message = "No generated solution or VS Code workspace was found. Generate project files for your IDE and try again."
+                if automatic:
+                    self.failed({"message": message})
+                else:
+                    QMessageBox.information(self, "Open Solution", message)
+                return
+
+            root = self.snapshot.get("rootDirectory") or self.snapshot.get("projectDirectory")
+            solution = solutions[0]
+            if not automatic:
+                # Show workspace-relative paths where possible so duplicate names can be distinguished.
+                folder = Path(root).resolve() if root else None
+                entries = {str(path.relative_to(folder)) if folder and path.is_relative_to(folder) else str(path): path for path in solutions}
+                label, accepted = QInputDialog.getItem(self, "Open Solution", "Generated solution or workspace", list(entries), 0, False)
+                if not accepted:
+                    return
+                solution = entries[label]
+
+            template = self.owner.store.options.get("ide", "")
+            if any(field == "solution" for _, field, _, _ in Formatter().parse(template)):
+                argv = expanded_command(template, self.snapshot, self.selected_change(), solution=solution)
+                launch_detached(argv, root or str(solution.parent))
+            elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(solution))):
+                raise OSError("Could not open the selected file. Set a Linux IDE command with {solution} in Application settings.")
+        except (ValueError, KeyError, OSError, RuntimeError) as error:
+            self.failed({"message": str(error)})
 
     def open_p4v(self, change=False, *, change_number=0):
         workspace = self.snapshot.get("workspace") or {}
@@ -983,7 +1149,7 @@ class WorkspacePane(QWidget):
         action("Tools…", self.tools_dialog)
         action("Build issues / health…", self.build_issues)
         action("Build issue notification settings…", self.issue_notification_settings)
-        action("Open in IDE", self.open_ide); action("Open in P4V", self.open_p4v); action("Open project folder", self.open_project_folder)
+        action("Open in IDE", self.open_ide); action("Open Solution…", self.open_solution); action("Open in P4V", self.open_p4v); action("Open project folder", self.open_project_folder)
         action("Perforce login…", self.perforce_login); action("Perforce SSO / terminal login…", lambda: self.terminal("login")); action("Perforce trust…", lambda: self.terminal("trust"))
         action("Sign in to Horde…", lambda: self.call("login"))
         action("Diagnostics…", lambda: self.call("diagnostics", lambda value: JSONDialog("UGS diagnostics", value, self).exec()))
@@ -1104,6 +1270,7 @@ class WorkspacePane(QWidget):
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 payload = dialog.payload()
                 if scope == "Global defaults": payload = {"globalArchives": payload["archives"]}
+                payload["archiveChannels"] = []
                 def saved(snapshot):
                     self.profile.archive_channels = []; self.owner.save(); self.apply_snapshot(snapshot)
                 self.call("configure", saved, **payload)
