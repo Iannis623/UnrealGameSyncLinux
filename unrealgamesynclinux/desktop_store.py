@@ -45,6 +45,11 @@ class DesktopProfile:
     author: str = ""
     type_filter: str = "All"
     badge_filter: str = ""
+    pane_sizes: list[int] = field(default_factory=list)
+    log_visible: bool = True
+    log_height: int = 0
+    status_details_open: bool = False
+    status_details_height: int = 0
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -70,6 +75,10 @@ class DesktopStore:
                     for key in ("editor_arguments", "archive_channels"):
                         if any(not isinstance(value, str) for value in getattr(profile, key)): raise ValueError(f"Invalid {key}")
                     if any(type(day) is not int or not 0 <= day <= 6 for day in profile.schedule_days): raise ValueError("Invalid schedule days")
+                    if profile.pane_sizes and (len(profile.pane_sizes) != 3 or any(type(size) is not int or not 0 < size < 2**31 for size in profile.pane_sizes)):
+                        raise ValueError("Invalid workspace pane sizes")
+                    if any(not 0 <= height < 2**31 for height in (profile.log_height, profile.status_details_height)):
+                        raise ValueError("Invalid workspace pane height")
                     datetime.strptime(profile.schedule_time, "%H:%M")
                     if profile.configuration not in ("Debug", "DebugGame", "Development"): raise ValueError("Invalid build configuration")
                     if not profile.id: raise ValueError("Empty profile identifier")

@@ -77,6 +77,8 @@ If you are upgrading from v1.1.4 or earlier, install the current release manuall
 
 Open **Project → Application settings… → Appearance** to preview a theme. **Default** is the original app theme, and **System** uses your desktop’s colors. The built-in presets share the same sizing and spacing. **Custom** lets you copy a preset and edit the palette, badge colors, typeface, spacing, corners, and borders. Choose **OK** to save or **Cancel** to restore your previous theme.
 
+Each workspace remembers the pane sizes and whether its log and **Status details** drawer are open, including after a restart.
+
 ## Develop and test
 
 You can test the frontend without connecting to a server:

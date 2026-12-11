@@ -40,6 +40,7 @@ HISTORY_PAGE_SIZE = 250
 WORKSPACE_REFRESH_INTERVAL_MS = 60_000
 WORKSPACE_REFRESH_DEBOUNCE_SECONDS = 15
 SYNC_MODES = ("sync", "single", "content")
+DEFAULT_PANE_SIZES = (450, 110, 150)
 
 
 def sync_progress_label(label, change):
@@ -188,7 +189,11 @@ class WorkspacePane(QWidget):
         self.branch_message = ""
         self.header_actions = {}
         self.update_change: int | None = None
-        self.log_height = 0
+        self.pane_layout_restored = False
+        self.pane_layout_timer = QTimer(self)
+        self.pane_layout_timer.setSingleShot(True)
+        self.pane_layout_timer.setInterval(250)
+        self.pane_layout_timer.timeout.connect(self.save_pane_layout)
         self.rows: list[dict] = []
         self.ready = False
         self.needs_reopen = False
@@ -285,14 +290,15 @@ class WorkspacePane(QWidget):
         self.log.setPlaceholderText("UGS sync, build and monitor output appears here.")
         activity_layout.addWidget(self.log, 1)
         self.content_splitter.addWidget(activity)
-        self.content_splitter.setSizes([450, 110, 150])
+        self.content_splitter.setSizes(DEFAULT_PANE_SIZES)
+        self.log.setVisible(self.profile.log_visible)
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.addWidget(self.content_splitter, 1)
         progress_row = QHBoxLayout(); self.progress = QProgressBar(); self.progress.setRange(0, 1000); self.progress.setValue(0); progress_row.addWidget(self.progress, 1)
-        self.log_toggle = QPushButton("Hide Log")
+        self.log_toggle = QPushButton("Hide Log" if self.profile.log_visible else "Show Log")
         self.log_toggle.clicked.connect(lambda: self.toggle_log())
         progress_row.addWidget(self.log_toggle)
         self.cancel = QPushButton("Cancel operation"); self.cancel.clicked.connect(self.client.cancel); progress_row.addWidget(self.cancel); body_layout.addLayout(progress_row)
@@ -306,8 +312,7 @@ class WorkspacePane(QWidget):
         self.status_details.setMinimumHeight(56)
         self.status_details.setAccessibleName("Status details")
         self.drawer_splitter.addWidget(self.status_details)
-        self.status_details.hide()
-        self.drawer_height = 0
+        self.status_details.setVisible(self.profile.status_details_open)
         layout.addWidget(self.drawer_splitter, 1)
 
         status_bar = QHBoxLayout()
@@ -321,14 +326,52 @@ class WorkspacePane(QWidget):
         self.status_toggle = QToolButton()
         self.status_toggle.setText("Status details")
         self.status_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.status_toggle.setArrowType(Qt.ArrowType.UpArrow)
+        self.status_toggle.setArrowType(Qt.ArrowType.DownArrow if self.profile.status_details_open else Qt.ArrowType.UpArrow)
         self.status_toggle.setCheckable(True)
+        self.status_toggle.setChecked(self.profile.status_details_open)
         self.status_toggle.setToolTip("Show or hide the full monitor and operation status")
         self.status_toggle.toggled.connect(self.toggle_status_drawer)
         status_bar.addWidget(self.status_toggle)
         layout.addLayout(status_bar)
+        self.content_splitter.splitterMoved.connect(self.pane_layout_changed)
+        self.drawer_splitter.splitterMoved.connect(self.pane_layout_changed)
         self.set_status("Open this project to start its monitors.")
         self.update_controls()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.pane_layout_restored:
+            QTimer.singleShot(0, self, self.restore_pane_layout)
+
+    def restore_pane_layout(self):
+        if self.pane_layout_restored or not self.isVisible():
+            return
+        self.pane_layout_restored = True
+        if self.profile.status_details_open:
+            self.size_status_drawer()
+        if self.profile.pane_sizes:
+            self.content_splitter.setSizes(self.profile.pane_sizes)
+
+    def remember_pane_layout(self):
+        self.profile.log_visible = not self.log.isHidden()
+        self.profile.status_details_open = not self.status_details.isHidden()
+        if not self.pane_layout_restored:
+            return
+        sizes = self.content_splitter.sizes()
+        if all(sizes):
+            self.profile.pane_sizes = sizes
+            if self.profile.log_visible:
+                self.profile.log_height = sizes[2]
+        if self.profile.status_details_open and self.status_details.height() > 0:
+            self.profile.status_details_height = self.status_details.height()
+
+    def pane_layout_changed(self, *_):
+        if self.profile in self.owner.store.profiles and not self.owner.store.load_error:
+            self.pane_layout_timer.start()
+
+    def save_pane_layout(self):
+        self.remember_pane_layout()
+        self.owner.save()
 
     def set_status(self, text: str):
         headline = next((line.strip() for line in text.splitlines() if line.strip()), "")
@@ -337,16 +380,20 @@ class WorkspacePane(QWidget):
         if self.status_details.toPlainText() != text:
             self.status_details.setPlainText(text)
 
+    def size_status_drawer(self):
+        total = max(0, self.drawer_splitter.height() - self.drawer_splitter.handleWidth())
+        height = min(self.profile.status_details_height or max(120, total // 4), total)
+        self.drawer_splitter.setSizes([total - height, height])
+
     def toggle_status_drawer(self, expanded: bool):
         if expanded:
-            total = self.drawer_splitter.height() - self.drawer_splitter.handleWidth()
-            height = min(self.drawer_height or max(120, total // 4), total)
             self.status_details.show()
-            self.drawer_splitter.setSizes([total - height, height])
+            self.size_status_drawer()
         else:
-            self.drawer_height = self.status_details.height()
+            self.profile.status_details_height = self.status_details.height()
             self.status_details.hide()
         self.status_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.UpArrow)
+        self.pane_layout_changed()
 
     def preference(self, field, value):
         setattr(self.profile, field, value); self.owner.save()
@@ -752,12 +799,13 @@ class WorkspacePane(QWidget):
         if visible == self.log.isHidden():
             sizes = self.content_splitter.sizes()
             if not visible:
-                self.log_height = sizes[2]
+                self.profile.log_height = sizes[2]
             self.log.setVisible(visible)
-            height = self.log_height if visible else self.log.parentWidget().minimumSizeHint().height()
+            height = (self.profile.log_height or DEFAULT_PANE_SIZES[2]) if visible else self.log.parentWidget().minimumSizeHint().height()
             sizes[0] += sizes[2] - height
             sizes[2] = height
             self.content_splitter.setSizes(sizes)
+            self.pane_layout_changed()
         self.log_toggle.setText("Hide Log" if visible else "Show Log")
         self.render_header_links()
         if visible:
@@ -1903,6 +1951,8 @@ class DesktopWindow(QMainWindow):
         pane = self.tabs.widget(index)
         if not isinstance(pane, WorkspacePane): return
         if pane.client.busy and QMessageBox.question(self, "Operation running", "Cancel this workspace's operation and close the tab?") != QMessageBox.StandardButton.Yes: return
+        pane.remember_pane_layout()
+        pane.pane_layout_timer.stop()
         pane.client.stop(); self.tabs.removeTab(index); self.retired.append(pane)
         for window in list(self.issue_alerts.values()):
             if window.pane is pane: window.reject()
@@ -1925,7 +1975,11 @@ class DesktopWindow(QMainWindow):
         self.closing = True
         if self.update_worker and self.update_worker.isRunning():
             event.ignore(); QTimer.singleShot(100, self.close); return
-        for pane in panes: pane.client.stop()
+        for pane in panes:
+            pane.pane_layout_timer.stop()
+            if pane not in self.retired:
+                pane.remember_pane_layout()
+            pane.client.stop()
         for window in list(self.issue_alerts.values()): window.reject()
         if any(pane.client.process.state() != QProcess.ProcessState.NotRunning for pane in panes):
             event.ignore(); QTimer.singleShot(100, self.close); return
