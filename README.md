@@ -12,11 +12,19 @@ The app is shown with **Skyward Relay**, a fictional Unreal project with simulat
 
 ### Workspace and changelists
 
-Browse changelists, see build and review status, and inspect change details alongside the sync log. Build badges with report links show a hand cursor on hover. Click one to open its CI report. The project header links to stream selection, the editor, and team tools.
+The synced changelist is bold, and colored badges show change types and build results. Click a build badge with a report link to open its CI report. The header includes **Open Solution…**, and the progress bar shows the changelist that was synced. Your pane sizes and log and Status details visibility are saved per workspace.
 
-![Skyward Relay workspace with the current Perforce changelist selected, editor build results, change details, and the sync log](docs/screenshots/workspace.png)
+![Skyward Relay with the synced changelist in bold, colored build badges, change details, and the completed sync for CL 18420](docs/screenshots/workspace.png)
 
 The header displays the app icon by default. To brand a project, place `Build/UnrealGameSync.png` next to its `.uproject` file.
+
+### Themes and live preview
+
+Preview a preset in **Project → Application settings… → Appearance**. Light and High Contrast use the same workspace layout. **Custom** lets you copy a preset and edit colors, typography, spacing, and borders before saving.
+
+![The same simulated workspace in the Light and High Contrast presets](docs/screenshots/themes.png)
+
+![Appearance settings showing the Custom preset and editable changelist and build badge colors](docs/screenshots/theme-customization.png)
 
 ### Sync filters
 
