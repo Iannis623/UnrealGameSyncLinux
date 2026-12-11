@@ -4,23 +4,26 @@ from PySide6.QtCore import QRectF, Qt, QUrl
 from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
+from .themes import BADGE_COLORS, active_theme, blend_colors
 
 BADGES_ROLE = Qt.ItemDataRole.UserRole + 1
 DIM_BADGES_ROLE = Qt.ItemDataRole.UserRole + 2
 TYPE_BADGES = (("ContainsCode", "Code"), ("ContainsContent", "Content"), ("ContainsUEFN", "UEFN"))
 
-# Fill colors for dark and light palettes respectively.
-COLORS = {
-    "code": ("#8ac1ff", "#255d9a"),
-    "content": ("#bfb0ff", "#64449c"),
-    "uefn": ("#fda5d5", "#9d3e77"),
-    "starting": ("#91ccec", "#27617d"),
-    "failure": ("#ff9b86", "#9e3b2e"),
-    "warning": ("#f6ce77", "#805711"),
-    "success": ("#95d89b", "#286a3b"),
-    "skipped": ("#bac3cf", "#5d6673"),
-    "unknown": ("#bac3cf", "#5d6673"),
-}
+# Fill colors for dark and light system palettes respectively.
+COLORS = BADGE_COLORS
+
+
+def contrasting_ink(background, preferred):
+    def luminance(color):
+        linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                  for value in color.getRgbF()[:3]]
+        return sum(weight * value for weight, value in zip((0.2126, 0.7152, 0.0722), linear))
+
+    levels = sorted((luminance(background), luminance(preferred)))
+    if (levels[1] + 0.05) / (levels[0] + 0.05) >= 4.5:
+        return preferred
+    return QColor("#ffffff" if luminance(background) < 0.18 else "#000000")
 
 
 def build_report_url(value):
@@ -63,8 +66,14 @@ class BadgeDelegate(QStyledItemDelegate):
 
         styled = QStyleOptionViewItem(option)
         self.initStyleOption(styled, index)
+        theme = active_theme()
+        high_contrast = theme is not None and theme.high_contrast
+        selected = bool(styled.state & QStyle.StateFlag.State_Selected)
         if dim == "row":
-            styled.palette.setColor(QPalette.ColorRole.HighlightedText, styled.palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
+            muted = styled.palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)
+            if high_contrast:
+                muted = contrasting_ink(styled.palette.color(QPalette.ColorRole.Highlight), muted)
+            styled.palette.setColor(QPalette.ColorRole.HighlightedText, muted)
         if badges:
             styled.text = ""
         widget = styled.widget
@@ -74,16 +83,23 @@ class BadgeDelegate(QStyledItemDelegate):
             return
 
         dark = styled.palette.color(QPalette.ColorRole.Base).lightnessF() < 0.5
+        radius = max(0, theme.radius - 1) if theme else 4
+        preferred_ink = QColor("#18212a" if dark else "#ffffff")
         painter.save()
         painter.setClipRect(styled.rect, Qt.ClipOperation.IntersectClip)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if dim:
+        if dim and not high_contrast:
             painter.setOpacity(0.5)
         painter.setFont(styled.font)
         for badge_rect, text, category, _ in self.badge_layout(styled, badges):
-            painter.setBrush(QColor(COLORS.get(category, COLORS["unknown"])[0 if dark else 1]))
+            color = theme.colors.get(f"badge_{category}", theme.colors["badge_unknown"]) if theme else COLORS.get(category, COLORS["unknown"])[0 if dark else 1]
+            fill = QColor(color)
+            if dim and high_contrast:
+                background = styled.palette.color(QPalette.ColorRole.Highlight if selected else QPalette.ColorRole.Base)
+                fill = blend_colors(background, fill, 0.5)
+            painter.setBrush(fill)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(badge_rect, 4, 4)
-            painter.setPen(QColor("#18212a" if dark else "#ffffff"))
+            painter.drawRoundedRect(badge_rect, radius, radius)
+            painter.setPen(contrasting_ink(fill, preferred_ink))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()

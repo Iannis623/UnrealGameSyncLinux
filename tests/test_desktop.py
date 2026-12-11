@@ -17,13 +17,93 @@ from unrealgamesynclinux import APP_ICON, APP_NAME, __version__
 from unrealgamesynclinux.badges import BADGES_ROLE, COLORS, DIM_BADGES_ROLE
 from unrealgamesynclinux.desktop import HISTORY_PAGE_SIZE, INITIAL_HISTORY_LIMIT, DesktopWindow, change_visible, expanded_command
 from unrealgamesynclinux.desktop_store import DesktopProfile, DesktopStore, schedule_due
-from unrealgamesynclinux.native_dialogs import WorkspaceDialog
+from unrealgamesynclinux.native_dialogs import PreferencesDialog, WorkspaceDialog
 from unrealgamesynclinux.solutions import generated_solutions
+from unrealgamesynclinux.themes import ThemeManager
 
 APP = QApplication.instance() or QApplication([])
 
 
 class DesktopTests(unittest.TestCase):
+    def test_theme_preview_cancel_and_custom_save(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = DesktopStore(Path(folder) / "desktop.json")
+            native_palette = QPalette(APP.palette())
+            original_stylesheet = APP.styleSheet()
+            original_theme = getattr(APP, "_ugs_theme", None)
+            manager = ThemeManager(APP)
+
+            def restore_theme():
+                APP.paletteChanged.disconnect(manager._system_palette_changed)
+                APP.setStyleSheet(original_stylesheet)
+                APP.setPalette(native_palette)
+                APP._ugs_theme = original_theme
+                manager.deleteLater()
+
+            self.addCleanup(restore_theme)
+            manager.apply({})
+            window = DesktopWindow(store, theme_manager=manager)
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            pane.apply_snapshot({
+                "workspace": {}, "state": {"CurrentChangeNumber": 123}, "changes": [{"number": 123}],
+                "message": "[Project docs](https://example.com/docs)", "statusPanelDarkColor": "#123456",
+            })
+            window.show()
+            self.assertEqual(APP.palette().color(QPalette.ColorRole.Window).name(), "#161c27")
+            pane.table.selectRow(0)
+            pane.status_toggle.click()
+            pane.content_splitter.setSizes([280, 95, 160])
+            APP.processEvents()
+            pane_sizes = pane.content_splitter.sizes(), pane.drawer_splitter.sizes()
+            control_size = pane.sync.sizeHint()
+
+            def preview_then_cancel(dialog):
+                picker = dialog.appearance.preset
+                self.assertEqual(picker.itemText(picker.findData("system")), "System")
+                for key, color in (("light", "#f0f3f8"), ("dark", "#202026"), ("high-contrast", "#08090b"),
+                                   ("system", native_palette.window().color().name())):
+                    picker.setCurrentIndex(picker.findData(key))
+                    self.assertEqual(APP.palette().color(QPalette.ColorRole.Window).name(), color)
+                    APP.processEvents()
+                    self.assertEqual((pane.content_splitter.sizes(), pane.drawer_splitter.sizes()), pane_sizes)
+                    self.assertEqual(pane.sync.sizeHint(), control_size)
+                self.assertEqual(APP.palette(), native_palette)
+                picker.setCurrentIndex(picker.findData("high-contrast"))
+                self.assertIn("#a2e8ff", pane.message.toHtml())
+                self.assertEqual(pane.header.dark_tint.name(), "#123456")
+                self.assertEqual(pane.selected_change(), 123)
+                self.assertTrue(pane.table.item(0, 1).font().bold())
+                return QDialog.DialogCode.Rejected
+
+            with patch.object(PreferencesDialog, "exec", preview_then_cancel):
+                window.preferences()
+            self.assertEqual(APP.palette().color(QPalette.ColorRole.Window).name(), "#161c27")
+            self.assertNotIn("theme", store.options)
+
+            def preview_then_save(dialog):
+                editor = dialog.appearance
+                editor.preset.setCurrentIndex(editor.preset.findData("custom"))
+                editor.copy_from.setCurrentIndex(editor.copy_from.findData("dark"))
+                editor.copy_preset()
+                self.assertEqual(APP.palette().color(QPalette.ColorRole.Window).name(), "#202026")
+                editor.set_color("current", "#29495a")
+                editor.set_color("badge_code", "#d4ab48")
+                editor.style_fields["radius"].setValue(10)
+                self.assertIn("border-radius: 10px", APP.styleSheet())
+                self.assertEqual(pane.table.item(0, 1).background().color().name(), "#29495a")
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(PreferencesDialog, "exec", preview_then_save), patch.object(window, "configure_autostart"):
+                window.preferences()
+            saved = DesktopStore(store.path).options
+            self.assertEqual(saved["theme"], "custom")
+            self.assertEqual(saved["custom_theme"]["colors"]["badge_code"], "#d4ab48")
+            self.assertEqual(saved["custom_theme"]["radius"], 10)
+            manager.apply({})
+            manager.apply(saved)
+            self.assertEqual(pane.table.item(0, 1).background().color().name(), "#29495a")
+
     def test_check_for_updates_uses_github_when_no_team_feed_is_configured(self):
         with tempfile.TemporaryDirectory() as folder:
             window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
@@ -645,6 +725,39 @@ class DesktopTests(unittest.TestCase):
                 request.call_args.kwargs["on_error"]({"message": "Workspace backend exited."})
                 self.assertEqual(pane.progress.text(), "Failed")
                 self.assertIn("Workspace backend exited.", pane.log.toPlainText())
+
+    def test_sync_progress_names_the_resolved_target_and_preserves_other_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = DesktopWindow(DesktopStore(Path(folder) / "desktop.json"))
+            self.addCleanup(window.close)
+            pane = window.open_profile(DesktopProfile(name="Fixture"), connect=False)
+            pane.apply_snapshot({
+                "workspace": {},
+                "state": {"CurrentChangeNumber": 120},
+                "latestChangeTypes": [{"Name": "LatestChange"}],
+            })
+
+            with patch.object(pane.client, "request") as request:
+                pane.update("sync", latest=True)
+                request.call_args.kwargs["on_result"]({"result": "Success", "change": 123})
+                self.assertEqual(pane.progress.text(), "Sync complete · CL 123")
+
+                pane.update("sync", change=124)
+                request.call_args.kwargs["on_error"]({"message": "Workspace backend exited."})
+                self.assertEqual(pane.progress.text(), "Sync failed · CL 124")
+
+                pane.update("sync", latest=True)
+                pane.backend_event("progress", {"change": 125, "text": "Preparing sync…"})
+                request.call_args.kwargs["on_error"]({"message": "Archive became unavailable."})
+                self.assertEqual(pane.progress.text(), "Sync failed · CL 125")
+
+                pane.update("sync", latest=True)
+                request.call_args.kwargs["on_error"]({"message": "Could not resolve a changelist."})
+                self.assertEqual(pane.progress.text(), "Sync failed")
+
+                pane.update("sync", change=126)
+                request.call_args.kwargs["on_result"]({"result": "FailedToCompile", "change": 126})
+                self.assertEqual(pane.progress.text(), "Build failed · CL 126")
 
     def test_archive_availability_preserves_preference_and_marks_missing_builds(self):
         with tempfile.TemporaryDirectory() as folder:

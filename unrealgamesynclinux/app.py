@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QTextCursor
+from PySide6.QtGui import QDesktopServices, QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from .core import Profile, changes_command, config_path, load_profiles, parse_changes, save_profiles, tokens, ugs_command
 from .process import Job
+from .themes import apply_app_theme, preset_theme
 
 
 GUIDE = """GETTING STARTED
@@ -601,37 +602,8 @@ class Window(QMainWindow):
 
 
 def apply_theme(app: QApplication):
-    # Optional: --system-theme leaves Breeze/desktop theme and palette in charge.
     app.setStyle("Fusion")
-    palette = QPalette()
-    for role, color in (
-        (QPalette.ColorRole.Window, "#161c27"), (QPalette.ColorRole.WindowText, "#e4ebf5"),
-        (QPalette.ColorRole.Base, "#101620"), (QPalette.ColorRole.AlternateBase, "#192230"),
-        (QPalette.ColorRole.Text, "#e4ebf5"), (QPalette.ColorRole.Button, "#253143"),
-        (QPalette.ColorRole.ButtonText, "#e4ebf5"), (QPalette.ColorRole.Highlight, "#215e61"),
-        (QPalette.ColorRole.HighlightedText, "#ffffff"), (QPalette.ColorRole.ToolTipBase, "#253143"),
-        (QPalette.ColorRole.ToolTipText, "#ffffff"),
-        (QPalette.ColorRole.PlaceholderText, "#8796aa"),
-    ):
-        palette.setColor(role, QColor(color))
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#738094"))
-    app.setPalette(palette)
-    app.setStyleSheet("""
-        QWidget { font-size: 13px; }
-        QLabel#title { font-size: 27px; font-weight: 600; }
-        QLabel#brand { color: #72d6c4; font-size: 17px; font-weight: 700; padding: 10px 0 22px; }
-        QLabel#muted { color: #9baabd; }
-        QPushButton { padding: 8px 12px; border: 1px solid #354257; border-radius: 5px; }
-        QPushButton:hover { border-color: #70c9ba; }
-        QPushButton#primary { background: #287c71; color: white; font-weight: 600; }
-        QPushButton:disabled { border-color: #253143; }
-        QLineEdit { padding: 8px; border: 1px solid #354257; border-radius: 4px; }
-        QPlainTextEdit, QTableWidget, QListWidget { border: 1px solid #2a3749; border-radius: 4px; }
-        QListWidget::item { padding: 12px 8px; }
-        QHeaderView::section { background: #202b3a; padding: 8px; border: none; }
-        QSplitter::handle { background: #253143; }
-        QSplitter::handle:hover { background: #4a6379; }
-    """)
+    apply_app_theme(app, preset_theme("default"), default=True)
 
 
 def main() -> int:

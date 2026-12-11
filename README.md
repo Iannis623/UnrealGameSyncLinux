@@ -73,6 +73,10 @@ If you are upgrading from v1.1.4 or earlier, install the current release manuall
 5. Use **Open Solution…** to pick an existing Unreal-generated `.sln`, `.slnf`, `.slnx`, or `.code-workspace` file. It opens in your default application for that file type. To choose another IDE, set a **Linux IDE command** such as `rider {solution}` or `code {solution}` in **Application settings**.
 6. Configure Linux equivalents for optional editor, SDK, and custom-tool workflows. Review workspace cleanup candidates before selecting anything to delete.
 
+## Appearance
+
+Open **Project → Application settings… → Appearance** to preview a theme. **Default** is the original app theme, and **System** uses your desktop’s colors. The built-in presets share the same sizing and spacing. **Custom** lets you copy a preset and edit the palette, badge colors, typeface, spacing, corners, and borders. Choose **OK** to save or **Cancel** to restore your previous theme.
+
 ## Develop and test
 
 You can test the frontend without connecting to a server:

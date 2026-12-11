@@ -187,6 +187,7 @@ internal sealed partial class BridgeSession
                     if (Flag(request, "binaries")) channels = await EnumerateArchivesAsync(cancellation);
                     if (request.TryGetProperty("latestType", out _)) change = await ResolveLatestAsync(Text(request, "latestType"), request, cancellation);
                     if (change <= 0) throw new InvalidOperationException("Choose a valid changelist.");
+                    BridgeHost.Emit("progress", new { change, text = "Preparing sync…", fraction = 0.0 });
                     if (mode == "sync" && request.TryGetProperty("latestType", out _))
                     {
                         int current = c.WorkspaceState!.Current.CurrentChangeNumber;
@@ -288,7 +289,7 @@ internal sealed partial class BridgeSession
             else if (result is WorkspaceUpdateResult.FailedToCompile or WorkspaceUpdateResult.FailedToCompileWithCleanWorkspace) events?.PostEvent(updateContext.ChangeNumber, EventType.DoesNotCompile);
             perforce?.Refresh();
             JsonElement after = Flag(request, "retry") ? pendingRequest : request;
-            return new { success, result, message, conflictToken = pendingToken, deleteFiles = updateContext.DeleteFiles, clobberFiles = updateContext.ClobberFiles, state = c.WorkspaceState.Current, launch = success && Flag(after, "runAfter") ? Launch(after) : null, openIde = success && Flag(after, "openIdeAfter") };
+            return new { success, result, message, change = syncing ? updateContext.ChangeNumber : 0, conflictToken = pendingToken, deleteFiles = updateContext.DeleteFiles, clobberFiles = updateContext.ClobberFiles, state = c.WorkspaceState.Current, launch = success && Flag(after, "runAfter") ? Launch(after) : null, openIde = success && Flag(after, "openIdeAfter") };
         }
         finally { workspaceLease?.Dispose(); workspaceLease = null; }
     }

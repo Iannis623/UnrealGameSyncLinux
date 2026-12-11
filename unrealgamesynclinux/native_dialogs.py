@@ -16,13 +16,14 @@ from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTime
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
     QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .desktop_store import DesktopProfile
+from .theme_editor import ThemeEditor
 
 
 def perforce_password(parent, server, user):
@@ -194,8 +195,9 @@ class WorkspaceDialog(_Dialog):
 
 
 class PreferencesDialog(_Dialog):
-    def __init__(self, options: dict[str, Any], parent: QWidget | None = None):
+    def __init__(self, options: dict[str, Any], parent: QWidget | None = None, *, system_palette=QApplication.palette):
         super().__init__(parent); self.setWindowTitle("Preferences"); self._options = deepcopy(options)
+        self.resize(650, 625)
         self.bridge = QLineEdit(str(options.get("bridge", "")))
         self.ide = QLineEdit(str(options.get("ide", "")))
         self.ide.setPlaceholderText("rider {solution}")
@@ -217,10 +219,16 @@ class PreferencesDialog(_Dialog):
         form.addRow(self.preview_builds)
         form.addRow("Loopback UGS automation port (Windows default 30422)", self.automation_port)
         contents = QWidget(); contents.setLayout(form); scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(contents)
-        layout = QVBoxLayout(self); layout.addWidget(scroll); layout.addWidget(self._buttons())
+        self.appearance = ThemeEditor(options, system_palette, self)
+        tabs = QTabWidget()
+        tabs.addTab(scroll, "General")
+        tabs.addTab(self.appearance, "Appearance")
+        layout = QVBoxLayout(self); layout.addWidget(tabs); layout.addWidget(self._buttons())
 
     def value(self) -> dict[str, Any]:
-        result = deepcopy(self._options); result.update({"bridge": self.bridge.text().strip(), "ide": self.ide.text().strip(), "p4v": self.p4v.text().strip(), "p4": self.p4.text().strip(), "terminal": self.terminal.text().strip(), "tab_label": self.tab_label.currentText(), "startup": self.startup.isChecked(), "minimize_to_tray": self.minimize_to_tray.isChecked(), "notifications": self.notifications.isChecked(), "update_stable": self.update_stable.text().strip(), "update_preview": self.update_preview.text().strip(), "preview_builds": self.preview_builds.isChecked(), "automation_port": self.automation_port.value()}); return result
+        result = deepcopy(self._options); result.update({"bridge": self.bridge.text().strip(), "ide": self.ide.text().strip(), "p4v": self.p4v.text().strip(), "p4": self.p4.text().strip(), "terminal": self.terminal.text().strip(), "tab_label": self.tab_label.currentText(), "startup": self.startup.isChecked(), "minimize_to_tray": self.minimize_to_tray.isChecked(), "notifications": self.notifications.isChecked(), "update_stable": self.update_stable.text().strip(), "update_preview": self.update_preview.text().strip(), "preview_builds": self.preview_builds.isChecked(), "automation_port": self.automation_port.value()})
+        result.update(self.appearance.value())
+        return result
 
 
 class _FilterCheckBox(QCheckBox):

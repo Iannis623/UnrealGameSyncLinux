@@ -15,7 +15,7 @@ import sys
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QSignalBlocker, QTimer, Qt, QUrl, Slot
-from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCursor
+from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QLinearGradient, QPainter, QPalette, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
@@ -26,19 +26,24 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QDesktopServices
 
 from . import APP_COMMAND, APP_ICON, APP_NAME, __version__, desktop_quote
-from .app import apply_theme
 from .badges import BADGES_ROLE, DIM_BADGES_ROLE, TYPE_BADGES, BadgeDelegate, build_report_url
 from .bridge_client import BridgeClient, default_bridge
 from .core import tokens
 from .desktop_store import DesktopProfile, DesktopStore, schedule_due
 from .native_dialogs import ArchiveDialog, BuildStepsDialog, ChoicesDialog, FilterDialog, JSONDialog, PreferencesDialog, ScheduleDialog, WorkspaceCleanupDialog, WorkspaceDialog, perforce_password
 from .solutions import generated_solutions
+from .themes import ThemeManager, active_theme, theme_color
 
 
 INITIAL_HISTORY_LIMIT = 100
 HISTORY_PAGE_SIZE = 250
 WORKSPACE_REFRESH_INTERVAL_MS = 60_000
 WORKSPACE_REFRESH_DEBOUNCE_SECONDS = 15
+SYNC_MODES = ("sync", "single", "content")
+
+
+def sync_progress_label(label, change):
+    return f"{label} · CL {change}" if change > 0 else label
 
 
 def launch_detached(argv: list[str], directory: str = ""):
@@ -110,6 +115,10 @@ class ProjectHeader(QWidget):
         background = self.palette().color(QPalette.ColorRole.Window)
         tint = self.dark_tint if background.lightnessF() < 0.5 and self.dark_tint.isValid() else self.light_tint
         if tint.isValid():
+            theme = active_theme()
+            if theme and theme.high_contrast:
+                tint = QColor(tint)
+                tint.setAlphaF(tint.alphaF() * 0.28)
             half_width = self.width() / 2
             gradient = QLinearGradient(self.width(), 0, half_width, half_width)
             gradient.setColorAt(0, tint)
@@ -444,6 +453,7 @@ class WorkspacePane(QWidget):
         if self.branch_message != message:
             self.branch_message = message
             self.message.setMarkdown(message)
+            self.color_branch_links()
             self.message.setVisible(bool(message))
         selected_type = self.latest.currentData()
         self.latest.blockSignals(True); self.latest.clear()
@@ -468,6 +478,26 @@ class WorkspacePane(QWidget):
         if action:
             action()
 
+    def color_branch_links(self):
+        document = self.message.document()
+        link_format = QTextCharFormat()
+        link_format.setForeground(QColor(theme_color(self.palette(), "link")))
+        ranges = []
+        block = document.begin()
+        while block.isValid():
+            index = block.begin()
+            while not index.atEnd():
+                fragment = index.fragment()
+                if fragment.charFormat().isAnchor():
+                    ranges.append((fragment.position(), fragment.length()))
+                index += 1
+            block = block.next()
+        cursor = QTextCursor(document)
+        for start, length in ranges:
+            cursor.setPosition(start)
+            cursor.setPosition(start + length, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(link_format)
+
     def render_header_links(self):
         self.header_actions.clear()
         if not self.snapshot:
@@ -480,7 +510,7 @@ class WorkspacePane(QWidget):
         busy = self.client.busy
         ready = self.ready and not self.needs_reopen
         idle = ready and not busy
-        foreground = "#8dddf4" if self.palette().color(QPalette.ColorRole.Window).lightnessF() < 0.5 else "#164c77"
+        foreground = theme_color(self.palette(), "link")
 
         def link(label, action=None):
             label = html.escape(str(label))
@@ -774,6 +804,10 @@ class WorkspacePane(QWidget):
         current_font = self.table.font()
         current_font.setBold(True)
         archive_mode = self.profile.binaries and not self.archives_unavailable()
+        palette = self.table.palette()
+        current_background = QColor(theme_color(palette, "current"))
+        good_text = QColor(theme_color(palette, "good"))
+        bad_text = QColor(theme_color(palette, "bad"))
         for row, change in enumerate(visible):
             number = int(change["number"]); details = change.get("details") or {}; summary = change.get("summary") or {}
             types = [(label, label.casefold(), None) for field, label in TYPE_BADGES if details.get(field)] or [("Unknown", "unknown", None)]
@@ -816,11 +850,11 @@ class WorkspacePane(QWidget):
                     item.setToolTip("\n".join(filter(None, (item.toolTip(), f"No compatible {missing_archive} binaries for CL {number}."))))
                 if current:
                     item.setFont(current_font)
-                    item.setBackground(QColor("#215e61"))
+                    item.setBackground(current_background)
                 elif missing_archive:
                     item.setForeground(self.table.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
-                elif verdict == "Bad": item.setForeground(QColor("#e88787"))
-                elif verdict == "Good": item.setForeground(QColor("#72d6c4"))
+                elif verdict == "Bad": item.setForeground(bad_text)
+                elif verdict == "Good": item.setForeground(good_text)
                 self.table.setItem(row, column, item)
             if number in selected:
                 for col in range(self.table.columnCount()): self.table.item(row, col).setSelected(True)
@@ -872,7 +906,8 @@ class WorkspacePane(QWidget):
         summary = change.get("summary") or {}
         lines = [change.get("description") or "", ""]
         for comment in summary.get("Comments") or []: lines.append(f"{comment.get('UserName')}: {comment.get('Text')}")
-        links = [f'<a href="ugs-link:{index}">{html.escape(link.get("name") or "Link")}</a>' for index, link in enumerate(change.get("links") or [])]
+        link_color = theme_color(self.palette(), "link")
+        links = [f'<a style="color:{link_color}" href="ugs-link:{index}">{html.escape(link.get("name") or "Link")}</a>' for index, link in enumerate(change.get("links") or [])]
         self.details.setHtml('<pre style="white-space:pre-wrap">' + html.escape("\n".join(lines)) + '</pre>' + " · ".join(links))
 
     def description_link(self, url):
@@ -944,16 +979,18 @@ class WorkspacePane(QWidget):
         if not self.ready or self.needs_reopen or self.client.busy: return
         selected = self.selected_change() if change is None else change
         number = selected or (self.snapshot.get("state") or {}).get("CurrentChangeNumber", -1)
-        if not latest and mode in ("sync", "single", "content") and selected <= 0:
+        if not latest and mode in SYNC_MODES and selected <= 0:
             self.failed({"message": "Select one changelist."}); return
         payload = {"mode": mode, "change": number, "configuration": self.profile.configuration, "build": self.profile.build_after and mode in ("sync", "single"), "runAfter": self.profile.run_after, "openIdeAfter": self.profile.ide_after, "generateProjectFiles": self.profile.generate_project_files and mode == "sync", **self.archive_update_options(), "scheduled": scheduled, **extra}
         if latest:
             payload["latestType"] = self.profile.schedule_type if scheduled else self.latest.currentData()
             payload["visibleChanges"] = self.visible_change_numbers()
-        elif mode in ("sync", "single", "content") and payload["binaries"]:
+        elif mode in SYNC_MODES and payload["binaries"]:
             row = next((row for row in self.rows if row["number"] == number), {})
             if archive := row.get("missingArchive"):
                 message = f"No compatible {archive} binaries are available for CL {number}. To sync this changelist from source, turn off Precompiled binaries."
+                self.progress.setValue(self.progress.minimum())
+                self.progress.setFormat(sync_progress_label("Sync failed", number))
                 QMessageBox.information(self, "Precompiled Binaries Unavailable", message)
                 return
         if not scheduled and mode in ("rebuild", "single", "content"):
@@ -961,11 +998,15 @@ class WorkspacePane(QWidget):
         self.run_update(**payload)
 
     def run_update(self, **payload):
+        syncing = payload.get("mode") in SYNC_MODES
+        requested_change = payload.get("change", 0) if syncing and "latestType" not in payload else 0
+        self.update_change = None
         self.progress.setValue(self.progress.minimum())
         self.progress.setFormat("Starting…")
+
         def result(value):
             if value.get("result") != "ConfirmEarlierSync":
-                self.update_result(value)
+                self.update_result(value, syncing=syncing, change=value.get("change") or self.update_change or requested_change)
                 return
             target, last_submitted = value["change"], value["lastSubmitted"]
             if payload.get("scheduled"):
@@ -975,7 +1016,12 @@ class WorkspacePane(QWidget):
                 self.run_update(**{**payload, "approvedTarget": target, "approvedLastSubmitted": last_submitted})
             else:
                 self.progress.setFormat("Cancelled")
-        self.call("update", result, on_error=lambda error: self.update_failed(error, interactive=not payload.get("scheduled")), **payload)
+
+        def failed(error):
+            self.update_failed(error, syncing=syncing, change=self.update_change or requested_change,
+                               interactive=not payload.get("scheduled"))
+
+        self.call("update", result, on_error=failed, **payload)
 
     def confirm_earlier_sync(self, target, last_submitted):
         message = (f"Sync Now selected CL {target}, which is older than your latest submitted CL {last_submitted}.\n\n"
@@ -985,25 +1031,32 @@ class WorkspacePane(QWidget):
                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
-    def update_failed(self, error, *, interactive=False):
+    def update_failed(self, error, *, syncing=False, change=0, interactive=False):
         self.update_change = None
-        self.progress.setFormat("Failed")
+        self.progress.setFormat(sync_progress_label("Sync failed", change) if syncing else "Failed")
         self.failed(error)
         if interactive and error.get("type") == "ArchiveUnavailableException":
             QMessageBox.information(self, "Precompiled Binaries Unavailable", error["message"])
 
-    def update_result(self, value):
+    def update_result(self, value, *, syncing=False, change=0):
         self.update_change = None
         result = value.get("result")
         if result == "Success":
             self.progress.setValue(self.progress.maximum())
-        self.progress.setFormat({
+        label = {
             "Success": "Succeeded",
             "Canceled": "Cancelled",
             "FilesToDelete": "Review required",
             "FilesToClobber": "Review required",
             "FailedToSyncLoginExpired": "Sign in required",
-        }.get(result, "Failed"))
+        }.get(result, "Failed")
+        if syncing and result == "Success":
+            label = sync_progress_label("Sync complete", change)
+        elif syncing and result in ("FailedToCompile", "FailedToCompileWithCleanWorkspace"):
+            label = sync_progress_label("Build failed", change)
+        elif syncing and label == "Failed":
+            label = sync_progress_label("Sync failed", change)
+        self.progress.setFormat(label)
         self.set_status(value.get("message") or str(result))
         if result == "FailedToSyncLoginExpired":
             if self.login_challenge is None:
@@ -1014,7 +1067,7 @@ class WorkspacePane(QWidget):
             entries = [{"id": path, "path": path, "action": "Delete" if key == "deleteFiles" else "Overwrite", "selected": bool(selected)} for path, selected in (value.get(key) or {}).items()]
             dialog = ChoicesDialog("Review changed files", entries, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                self.run_update(mode="sync", retry=True, conflictToken=value["conflictToken"], **{key: dialog.selected_ids()})
+                self.run_update(mode="sync", change=change, retry=True, conflictToken=value["conflictToken"], **{key: dialog.selected_ids()})
             else:
                 self.progress.setFormat("Cancelled")
             return
@@ -1494,7 +1547,7 @@ class WorkspacePane(QWidget):
 
 
 class DesktopWindow(QMainWindow):
-    def __init__(self, store: DesktopStore | None = None, auto_open=False):
+    def __init__(self, store: DesktopStore | None = None, auto_open=False, *, theme_manager=None):
         super().__init__()
         self.store = store or DesktopStore(); self.closing = False; self.retired = []; self.update_worker = None
         self.update_callback = None
@@ -1506,6 +1559,9 @@ class DesktopWindow(QMainWindow):
         version.setToolTip("Installed version")
         self.menuBar().setCornerWidget(version, Qt.Corner.TopRightCorner)
         self.tabs = QTabWidget(); self.tabs.setTabsClosable(True); self.tabs.tabCloseRequested.connect(self.close_tab); self.setCentralWidget(self.tabs)
+        self.theme_manager = theme_manager
+        if self.theme_manager:
+            self.theme_manager.changed.connect(self.refresh_theme)
         self.empty = QLabel("Open an Unreal project to begin.\nThe matching source-built UGS backend handles project discovery, sync and builds."); self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter); self.tabs.addTab(self.empty, "Getting started")
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip(APP_NAME)
@@ -1576,12 +1632,39 @@ class DesktopWindow(QMainWindow):
             self.save(); self.menu_ui(); pane.connect_backend()
 
     def preferences(self):
-        dialog = PreferencesDialog(self.store.options, self)
+        if self.theme_manager is None:
+            self.theme_manager = ThemeManager(QApplication.instance())
+            self.theme_manager.changed.connect(self.refresh_theme)
+            self.theme_manager.apply(self.store.options)
+        original_options = self.store.options
+        original_appearance = original_options | {"theme": self.theme_manager.key}
+        dialog = PreferencesDialog(original_appearance, self, system_palette=lambda: self.theme_manager.system_palette)
+        dialog.appearance.preview_changed.connect(self.theme_manager.apply)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.store.options = dialog.value(); self.save(); self.configure_autostart(); self.automation.configure()
+            self.store.options = dialog.value()
+            try:
+                self.store.save()
+            except (OSError, ValueError) as error:
+                self.store.options = original_options
+                self.theme_manager.apply(original_appearance)
+                QMessageBox.warning(self, "Settings could not be saved", str(error))
+                return
+            self.theme_manager.apply(self.store.options)
+            self.configure_autostart(); self.automation.configure()
             for index in range(self.tabs.count()):
                 pane = self.tabs.widget(index)
                 if isinstance(pane, WorkspacePane): self.update_tab_label(pane)
+        else:
+            self.theme_manager.apply(original_appearance)
+
+    def refresh_theme(self):
+        for index in range(self.tabs.count()):
+            pane = self.tabs.widget(index)
+            if isinstance(pane, WorkspacePane):
+                pane.render_header_links()
+                pane.color_branch_links()
+                pane.render_rows()
+                pane.header.update()
 
     def custom_tools(self):
         dialog = JSONDialog("Linux tool commands", self.store.options.get("linux_tools") or [], self, editable=True)
@@ -1865,8 +1948,10 @@ def main():
         if not instance.start_or_handoff(uris): return 0
     except OSError as error:
         QMessageBox.warning(None, "UGS instance", str(error)); return 1
-    if "--system-theme" not in sys.argv: apply_theme(app)
-    window = DesktopWindow(auto_open=True); window.show()
+    store = DesktopStore()
+    theme_manager = ThemeManager(app)
+    theme_manager.apply({"theme": "system"} if "--system-theme" in sys.argv else store.options)
+    window = DesktopWindow(store, auto_open=True, theme_manager=theme_manager); window.show()
     instance.callback = window.automation.uris
     if uris:
         deadline = datetime.now() + timedelta(minutes=2)
