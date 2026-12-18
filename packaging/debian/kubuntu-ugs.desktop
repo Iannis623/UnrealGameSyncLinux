@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=UnrealGameSyncLinux
+Comment=Set up or launch UnrealGameSyncLinux
+Exec=/usr/bin/unrealgamesynclinux %u
+Icon=unrealgamesynclinux
+Terminal=false
+Categories=Development;
+StartupNotify=true
+MimeType=x-scheme-handler/ugs;

@@ -66,6 +66,12 @@ Pass either the checkout or its `Engine` directory. The installer uses the engin
 
 The installer builds the bridge and its dependencies, runs the bridge's self-test, and adds **UnrealGameSyncLinux** to your application menu. It installs per user and preserves your existing configuration. Launch it with `unrealgamesynclinux` or `~/.local/bin/unrealgamesynclinux`. The previous `kubuntu-ugs` command works as an alias.
 
+### Debian package
+
+On Kubuntu and other Debian-based desktops, build the amd64 launcher package with `python3 packaging/debian/build.py`. Install the resulting `.deb` from `dist/` with `sudo apt install ./dist/<package-name>.deb`.
+
+Open **UnrealGameSyncLinux** from the app menu. For a first installation, select your prepared Unreal Engine source checkout. Setup opens a terminal to build the bridge and install the app for your account. You can also run `/usr/bin/unrealgamesynclinux --setup --engine /path/to/UnrealEngine` from a terminal. The running app uses **Check for updates** for subsequent source updates.
+
 ## Update
 
 Choose **Project → Check for updates…** to check GitHub for a newer stable release. The app verifies the source archive before starting the installer in your terminal, using the Unreal Engine checkout from your last source install. Reopen the app when the terminal reports that installation succeeded. The right edge of the menu bar and **Help → About** show the installed version.
